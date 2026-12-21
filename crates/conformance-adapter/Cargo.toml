@@ -1,0 +1,11 @@
+[package]
+name = "conformance-adapter"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+duckpanel = { version = "0.1.0", path = "../duckpanel" }
+serde_json = "1"
+serde = "1"

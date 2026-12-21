@@ -1,0 +1,167 @@
+use serde_json::{Value, json};
+use tauri::Manager;
+use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder, mock_context, noop_assets};
+
+#[test]
+fn commands_share_state_and_use_app_defaults() {
+    check_commands(false);
+}
+#[test]
+fn explicit_options_win() {
+    check_commands(true);
+}
+fn check_commands(explicit: bool) {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let storage = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let options = duckpanel::Options {
+        endpoint: format!("http://{}/", server.server_addr()),
+        storage_directory: explicit.then(|| storage.path().join("custom")),
+        app_version: explicit.then(|| "7.8.9".into()),
+        ..Default::default()
+    };
+    // Mock contexts have no app capability manifest. Grant the local IPC calls explicitly.
+    let mut context = mock_context(noop_assets());
+    context.config_mut().app.app_directories_override = Some(
+        tauri::utils::config::AppDirectoriesOverride::Root(storage.path().into()),
+    );
+    for command in [
+        "track",
+        "identify",
+        "register",
+        "set_user_properties",
+        "set_once",
+        "increment",
+        "reset",
+        "opt_in",
+        "opt_out",
+        "has_opted_out",
+        "capture_error",
+        "flush",
+    ] {
+        context.runtime_authority_mut().__allow_command(
+            format!("plugin:duckpanel|{command}"),
+            tauri::utils::acl::ExecutionContext::Local,
+        );
+    }
+    let app = mock_builder()
+        .plugin(tauri_plugin_duckpanel::init("test", options))
+        .build(context)
+        .unwrap();
+    let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let other = tauri::WebviewWindowBuilder::new(&app, "other", Default::default())
+        .build()
+        .unwrap();
+    let invoke = |command: &str, args: Value| {
+        get_ipc_response(
+            if command == "identify" { &other } else { &view },
+            tauri::webview::InvokeRequest {
+                cmd: format!("plugin:duckpanel|{command}"),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "tauri://localhost".parse().unwrap(),
+                body: args.into(),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.into(),
+            },
+        )
+        .unwrap()
+    };
+
+    invoke("opt_out", json!({}));
+    assert!(
+        invoke("has_opted_out", json!({}))
+            .deserialize::<bool>()
+            .unwrap()
+    );
+    invoke("opt_in", json!({}));
+    assert!(
+        !invoke("has_opted_out", json!({}))
+            .deserialize::<bool>()
+            .unwrap()
+    );
+    invoke("track", json!({"event":false}));
+    invoke("identify", json!({"userId":"u"}));
+    invoke("register", json!({"props":{"plan":"free"}}));
+    invoke(
+        "track",
+        json!({"event":"started","props":{"n":4},"ttl":{"days":2}}),
+    );
+    invoke("set_user_properties", json!({"props":{"level":3}}));
+    invoke("set_once", json!({"props":{"first":true}}));
+    invoke("increment", json!({"name":"hits","by":2.5}));
+    invoke("reset", json!({}));
+    assert_ne!(app.state::<duckpanel::Client>().distinct_id(), "u");
+    for stack in [
+        include_str!("fixtures/webkit.txt"),
+        "Error: bad\n    at save (app.js:4:7)",
+    ] {
+        invoke(
+            "capture_error",
+            json!({"name":"RangeError","message":"bad","stack":stack,"context":{"n":7}}),
+        );
+    }
+    invoke(
+        "capture_error",
+        json!({"name":"","stack":"garbage","context":42}),
+    );
+    let receiver = std::thread::spawn(move || {
+        let mut request = server
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let batch: Value =
+            serde_json::from_reader(flate2::read::GzDecoder::new(request.as_reader())).unwrap();
+        request.respond(tiny_http::Response::empty(200)).unwrap();
+        batch
+    });
+    assert!(invoke("flush", json!({})).deserialize::<bool>().unwrap());
+    let batch = receiver.join().unwrap();
+    assert_eq!(batch["sdk"]["name"], "tauri");
+
+    let events = batch["events"].as_array().unwrap();
+    assert_eq!(events.len(), 8);
+    for (event, site) in events[5..7].iter().zip(["load", "save"]) {
+        assert_eq!(event["event"], "$error");
+        let p = &event["props"];
+        assert_eq!(p["$error_type"], "RangeError");
+        assert_eq!(p["$error_message"], "bad");
+        assert_eq!(p["$frames"][0]["function"], site);
+        assert_eq!(p["$handled"], true);
+        assert_eq!(p["$fatal"], false);
+        assert_eq!(p["$context"]["n"], 7);
+    }
+    let p = &events[7]["props"];
+    assert_eq!(p["$error_type"], "Error");
+    assert_eq!(p["$error_message"], "");
+    assert_eq!(p["$frames"], json!([]));
+    assert!(p.get("$context").is_none());
+    assert_eq!(events[0]["event"], "$identify");
+    let e = &events[1];
+    assert_eq!(e["event"], "started");
+    assert_eq!(e["distinct_id"], "u");
+    assert_eq!(e["ttl_days"], 2);
+    assert_eq!(e["props"]["n"], 4);
+    assert_eq!(e["props"]["plan"], "free");
+    assert_eq!(
+        e["props"]["$app_version"],
+        if explicit {
+            "7.8.9".to_string()
+        } else {
+            app.package_info().version.to_string()
+        }
+    );
+    assert_eq!(events[2]["props"]["$set"]["level"], 3);
+    assert_eq!(events[3]["props"]["$set_once"]["first"], true);
+    assert_eq!(events[4]["props"]["$add"]["hits"], 2.5);
+    assert!(
+        storage
+            .path()
+            .join(if explicit { "custom" } else { "duckpanel" })
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_some()
+    );
+}

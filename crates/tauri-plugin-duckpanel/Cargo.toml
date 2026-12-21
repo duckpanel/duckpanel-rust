@@ -1,0 +1,29 @@
+[package]
+name = "tauri-plugin-duckpanel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+authors = ["duckpanel"]
+description = "Duckpanel analytics and error reporting for Tauri applications"
+license = "MIT"
+repository = "https://github.com/duckpanel/duckpanel-rust"
+homepage = "https://github.com/duckpanel/duckpanel-rust"
+readme = "README.md"
+keywords = ["duckpanel", "analytics", "error-reporting", "tauri"]
+categories = ["gui"]
+include = ["/src/**", "/README.md", "/LICENSE", "/build.rs", "/permissions/**"]
+links = "tauri-plugin-duckpanel"
+
+[dependencies]
+duckpanel = { version = "0.1.0", path = "../duckpanel" }
+tauri = { version = "~2.13.1", default-features = false }
+serde_json = "1"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
+
+[dev-dependencies]
+tauri = { version = "~2.13.1", default-features = false, features = ["test"] }
+flate2 = "1"
+tiny_http = "0.12"
+tempfile = "3"

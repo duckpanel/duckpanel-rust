@@ -1,0 +1,24 @@
+[package]
+name = "bevy_duckpanel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+authors = ["duckpanel"]
+description = "Duckpanel analytics and error reporting for Bevy games"
+license = "MIT"
+repository = "https://github.com/duckpanel/duckpanel-rust"
+homepage = "https://github.com/duckpanel/duckpanel-rust"
+readme = "README.md"
+keywords = ["duckpanel", "analytics", "error-reporting", "bevy"]
+categories = ["game-development"]
+include = ["/src/**", "/README.md", "/LICENSE"]
+
+[dependencies]
+duckpanel = { version = "0.1.0", path = "../duckpanel" }
+bevy_app = { version = "0.20", default-features = false }
+bevy_ecs = { version = "0.20", default-features = false }
+bevy_window = { version = "0.20", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+flate2 = "1"
+serde_json = "1"

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-has-opted-out"
+description = "Enables the has_opted_out command without any pre-configured scope."
+commands.allow = ["has_opted_out"]
+
+[[permission]]
+identifier = "deny-has-opted-out"
+description = "Denies the has_opted_out command without any pre-configured scope."
+commands.deny = ["has_opted_out"]

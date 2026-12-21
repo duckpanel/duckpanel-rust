@@ -1,0 +1,207 @@
+# Duckpanel Rust SDK
+
+## Quick start
+
+With Rust 1.85 or newer, install the SDK from the registry.
+
+```sh
+cargo add duckpanel
+```
+
+For [Bevy](#bevy), also run `cargo add bevy_duckpanel`. For [Tauri](#tauri),
+run `cargo add duckpanel` and `cargo add tauri-plugin-duckpanel` in `src-tauri`.
+
+Set `DUCKPANEL_KEY` to your project key. With default options, the client
+uses `duckpanel::DEFAULT_ENDPOINT` (`https://ingest.duckpanel.io`) under
+contract 1.2. Keep the client alive for the application's lifetime.
+
+```rust
+fn main() -> Result<(), std::env::VarError> {
+    let key = std::env::var("DUCKPANEL_KEY")?;
+    let client = duckpanel::init(&key, Default::default()).expect("invalid endpoint");
+    client.track("app_started", Default::default(), None);
+    Ok(())
+}
+```
+
+## Self-hosting
+
+Set `DUCKPANEL_ENDPOINT` to your server's base URL and pass it explicitly.
+The SDK never reads the environment itself. Use the same `endpoint` field
+on `ServerOptions` for the server client.
+
+```rust
+fn connect() -> Result<Option<duckpanel::Client>, std::env::VarError> {
+    let key = std::env::var("DUCKPANEL_KEY")?;
+    let options = duckpanel::Options {
+        endpoint: std::env::var("DUCKPANEL_ENDPOINT")?,
+        ..Default::default()
+    };
+    Ok(duckpanel::init(&key, options))
+}
+```
+
+An omitted, empty or whitespace-only endpoint selects the hosted default.
+Supply an absolute HTTP or HTTPS URL without a query or fragment. The SDK
+removes trailing slashes and keeps the path prefix, so `/prefix/` becomes
+`/prefix/v1/batch?key=…` for event delivery.
+
+An invalid explicit endpoint produces this warning.
+
+```text
+duckpanel: invalid endpoint; expected an http(s) base URL without query or fragment
+```
+
+Initialisation returns `None` and the client stays uninitialised. It sends
+nothing and never falls back to the hosted default. A later call with a
+valid endpoint works.
+
+## Identify users and track events
+
+Run `cargo add serde_json` for the JSON properties and lifetimes in this example.
+
+```rust
+use duckpanel::{Options, Properties, init};
+use serde_json::json;
+
+fn main() -> Result<(), std::env::VarError> {
+    let client = init(&std::env::var("DUCKPANEL_KEY")?, Options {
+        ttl: Some(json!({"months": 1})),
+        ..Options::default()
+    }).expect("invalid endpoint");
+
+    client.identify("account-42");
+    let mut props = Properties::new();
+    props.insert("level".into(), json!(3));
+    client.track("level_started", props, Some(json!({"days": 7})));
+    client.track("level_finished", Properties::new(), None);
+    client.reset(); // Sign out.
+    Ok(())
+}
+```
+
+The shorter lifetime wins. Here the first event lasts seven days and the second inherits one calendar month. Use whole months, weeks or days totaling 1 to 3650 days.
+
+Delivery runs on a background thread. Calling `client.flush()` or dropping the last handle waits up to five seconds for delivery. Pending events are saved for restart.
+
+## Offline storage
+
+The client appends each queued event to a local journal before returning.
+The worker groups event saves into a full snapshot about every 100 ms.
+Identity, registered properties, consent and batch changes trigger immediate
+snapshots, as do flush and shutdown.
+
+A hard process kill loses no completed journal write. On restart the client
+replays entries newer than the snapshot and ignores an incomplete final line.
+A power cut may lose about 100 ms of events. The SDK does not call `fsync`,
+so this estimate is no guarantee.
+
+## Device opt-out
+
+Call `client.opt_out()` to clear pending events and stop collection. Check the saved choice with `client.has_opted_out()`. Call `client.opt_in()` when the user opts back in.
+
+## Manual error capture
+
+Pass a caught error and context to the client. Manual capture works with default options. Automatic panic capture is off by default.
+
+```rust
+fn report(client: &duckpanel::Client, error: &dyn std::error::Error) {
+    let mut context = duckpanel::Properties::new();
+    context.insert("operation".into(), serde_json::json!("save"));
+    client.capture_error(error, context);
+}
+```
+
+## Panic capture
+
+Set `Options::capture_errors` to `true` to install a process-wide panic hook.
+Keep the first enabled client alive. The hook writes fatal reports to the journal
+for delivery on the next launch, then calls the previous hook.
+
+For panics, the hook waits for `before_send` on a separate thread before
+writing anything. Returning `None` or panicking drops the report.
+With `panic = "abort"`, a panic inside `before_send` aborts the process
+before any report is written. The callback must never take locks the app
+might hold while panicking.
+
+Capture is best effort. The hook skips the report if the journal lock is busy.
+If the client state lock is busy, the report may lack the event trail and
+automatic properties.
+
+## Server
+
+Use the same `duckpanel` crate as in the [quick start](#quick-start). Create one `duckpanel::ServerClient` at startup and share cheap clones across handlers. In an Axum app, put the client in router state and pass it with the authenticated user's ID to a helper like `checkout`. The example simulates one request using `DUCKPANEL_KEY`.
+
+```rust
+use duckpanel::{ServerClient, ServerOptions};
+fn checkout(client: &ServerClient, user_id: &str) {
+    client.track(user_id, "checkout_started", Default::default(), Default::default());
+}
+fn main() {
+    let client = ServerClient::new(&std::env::var("DUCKPANEL_KEY").unwrap(), ServerOptions::default()).expect("invalid endpoint");
+    checkout(&client, "user-42");
+    println!("Undelivered: {}", client.shutdown().undelivered);
+}
+```
+
+### Request identity and properties
+
+Supply a nonempty string `distinct_id` on every event and user update. A missing or invalid ID triggers a warning and drops the call. `client.context(distinct_id, props)` binds both values to one request. Concurrent handles never share IDs or properties. An explicit ID takes precedence for a call through `request.with_id(other_id)`.
+
+The client never remembers a user between calls. It has no sessions, `identify`, `reset`, `register`, `opt_out` or `opt_in`. Check consent in your handler before tracking.
+
+Properties merge in order, with later values winning — `default_props`, automatic properties, request properties, then caller properties. Automatic properties include `$platform` (`server`), `$runtime` (`rust`) and `$runtime_version` (the compiler version when available). For imports, pass `TrackOptions { time: Some(unix_ms), ..Default::default() }` to `track` to override the server clock with Unix milliseconds.
+
+### Errors
+
+Only `capture_error` allows an omitted ID. An explicit valid `distinct_id` on the call takes precedence over the request handle's ID. If the call omits the ID, `capture_error` uses the handle's ID. With neither an ID nor a handle, it uses the fixed literal `$server`. Automatic panic reports also use `$server`. The SDK never generates or stores this ID as identity. An explicitly empty or non-string ID (including `null`) triggers a warning and drops the report even with a valid request handle. The environment defaults to `production`.
+
+Manual capture always works. Automatic capture is off by default because panic hooks affect the whole process. Set `capture_errors: true` to opt in and keep the first enabled client alive. The hook chains the previous hook and preserves normal crash behaviour.
+
+### Delivery and shutdown
+
+The queue lives entirely in memory. Nothing goes to disk, including a spool file. Rust has no standard end-of-request hook (`per_request`). Call `client.flush()` at request end if needed, or shut down there if the process ends with the request.
+
+Call `client.shutdown()` before exit, for example from a drop guard. The SDK leaves termination signals to the application because replacing its handlers could change how the process exits. Shutdown stops timers, flushes and returns a `ShutdownReport` with the `undelivered` count. Later calls warn and do nothing. Dropping the last clone also attempts a best-effort flush. Both waits are bounded by `shutdown_timeout_ms`, which defaults to 5000 and is clamped to 0–60000 with a warning.
+
+## Bevy
+
+For Bevy 0.20, add [bevy_duckpanel](crates/bevy_duckpanel/README.md) alongside the core dependency. The plugin requires Rust 1.97.1.
+
+Add `DuckpanelPlugin` to your Bevy app and request `Res<Duckpanel>` in systems. The resource dereferences to the core client.
+
+```rust
+use bevy::prelude::*;
+use bevy_duckpanel::{Duckpanel, DuckpanelPlugin};
+
+fn main() -> Result<(), std::env::VarError> {
+    App::new()
+        .add_plugins(DefaultPlugins)
+        .add_plugins(DuckpanelPlugin {
+            key: std::env::var("DUCKPANEL_KEY")?,
+            options: Default::default(),
+        })
+        .add_systems(Startup, game_started)
+        .run();
+    Ok(())
+}
+
+fn game_started(dp: Res<Duckpanel>) {
+    dp.track("game_started", Default::default(), None);
+}
+```
+
+When a window loses focus or Bevy sends `AppLifecycle::WillSuspend` or `Suspended`, the plugin starts a flush without waiting for delivery. On `AppExit`, it waits up to five seconds. Pending events carry over to the next launch.
+
+## Tauri
+
+The [Tauri plugin and JavaScript guide](crates/tauri-plugin-duckpanel/README.md) covers registration, permissions and webview calls. All webviews share one Rust client per app, with `sdk.name` set to `tauri`. Call `captureErrors()` in each webview for uncaught errors and unhandled rejections. Enable `capture_errors` for Rust panics.
+
+Focus loss starts a background save and flush. On quit, the plugin waits up to three seconds for delivery. Persisted events carry over to the next launch.
+
+## Conformance
+
+Both clients meet Duckpanel contract 1.2.
+
+- [Device report](docs/conformance/contract-1.2.txt) — 51 PASS, 4 SKIP, 0 FAIL. The headless core lacks device metadata (C-PLAT-1) and access to the app version (C-PLAT-5). Shell callbacks need native tests (C-PLAT-8), and native apps have no page lifecycle (C-PLAT-9).
+- [Server report](docs/conformance/contract-1.2-server.txt) — 41 PASS, 1 SKIP, 0 FAIL. The suite automatically skips C-SRV-8 because Rust lacks `per_request`. The server adapter's hello declares `"capabilities":["server","context","instances","exceptions","await_flush","gzip"],"skips":{}`.

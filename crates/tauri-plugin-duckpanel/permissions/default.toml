@@ -1,0 +1,3 @@
+[default]
+description = "Allows all Duckpanel commands."
+permissions = ["allow-track", "allow-identify", "allow-register", "allow-set-user-properties", "allow-set-once", "allow-increment", "allow-reset", "allow-opt-in", "allow-opt-out", "allow-has-opted-out", "allow-flush", "allow-capture-error"]

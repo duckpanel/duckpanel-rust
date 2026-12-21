@@ -1,0 +1,21 @@
+{
+  "name": "@duckpanel/tauri",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": { "build": "tsup" },
+  "dependencies": { "@tauri-apps/api": "^2.13.0" },
+  "devDependencies": {
+    "jsdom": "^31.3.0",
+    "tsup": "^9.0.0",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

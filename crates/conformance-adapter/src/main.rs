@@ -1,0 +1,148 @@
+use duckpanel::{Client, Options, Properties};
+use serde_json::{Value, json};
+use std::{env, io, sync::Arc, time::Duration};
+
+fn main() -> io::Result<()> {
+    let hello = json!({"hello": {
+        "sdk": duckpanel::SDK_NAME,
+        "version": duckpanel::SDK_VERSION,
+        "contract": "1.2",
+        "capabilities": ["storage","sync_storage","instances","exceptions","await_flush","gzip","dev_environment"],
+        "skips": {
+            "C-PLAT-1": "The headless core has no device metadata provider.",
+            "C-PLAT-5": "The library cannot read the caller's package version.",
+            "C-PLAT-8": "Shell lifecycle callbacks require native tests.",
+            "C-PLAT-9": "Native apps have no page lifecycle.",
+            "C-PLAT-11": "The core supports manual error capture only.",
+            "C-PLAT-12": "The core has no console hook."
+        }
+    }});
+    println!("{hello}");
+    let mut handle = None;
+    for line in io::stdin().lines() {
+        let command: Value = match serde_json::from_str(&line?) {
+            Ok(c) => c,
+            Err(e) => {
+                println!("{}", json!({"id":null,"ok":false,"error":e.to_string()}));
+                continue;
+            }
+        };
+        let id = &command["id"];
+        let response = match execute(&command, &mut handle) {
+            Ok(value) => json!({"id":id,"ok":true,"value":value}),
+            Err(error) => json!({"id":id,"ok":false,"error":error}),
+        };
+        println!("{response}");
+        if command["cmd"] == "close" {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn warning(line: &str) {
+    println!("{}", json!({"warning":line}));
+}
+
+fn options(v: &Value) -> Result<Options, &'static str> {
+    let mut o = Options {
+        endpoint: decode::<Option<String>>(&v["endpoint"])?.unwrap_or_default(),
+        storage_directory: Some(
+            env::var_os("DUCKPANEL_CONFORMANCE_STATE_DIR")
+                .ok_or("missing state directory")?
+                .into(),
+        ),
+        logger: Arc::new(warning),
+        ttl: v.get("ttl").cloned(),
+        environment: v["environment"].as_str().map(String::from),
+        app_version: v["app_version"].as_str().map(String::from),
+        release: v["release"].as_str().map(String::from),
+        ..Options::default()
+    };
+    if let Some(n) = v.get("flush_at") {
+        o.flush_at = decode(n)?;
+    }
+    if let Some(n) = v.get("max_queued_events") {
+        o.max_queued_events = decode(n)?;
+    }
+    if let Some(n) = v.get("flush_interval_ms") {
+        o.flush_interval = Duration::from_millis(decode(n)?);
+    }
+    if let Some(b) = v.get("capture_errors") {
+        o.capture_errors = decode(b)?;
+    }
+    if let Some(b) = v.get("opt_out_by_default") {
+        o.opt_out_by_default = decode(b)?;
+    }
+    Ok(o)
+}
+
+fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, &'static str> {
+    serde_json::from_value(v.clone()).map_err(|_| "incorrect argument type")
+}
+
+fn execute(c: &Value, handle: &mut Option<Client>) -> Result<Value, &'static str> {
+    let string = |k: &str| c[k].as_str().ok_or("expected string");
+    let props = |k: &str| -> Result<Properties, _> {
+        c.get(k)
+            .map(decode)
+            .transpose()
+            .map(Option::unwrap_or_default)
+    };
+    let cmd = string("cmd")?;
+    let opts = &c["options"];
+    macro_rules! client {
+        () => {
+            match duckpanel::current(warning) {
+                Some(client) => client,
+                None => return Ok(Value::Null),
+            }
+        };
+    }
+    match cmd {
+        "endpoint" => {
+            return Ok(json!(
+                duckpanel::resolve_endpoint(c.get("endpoint"))
+                    .inspect_err(|message| warning(message))
+                    .ok()
+            ));
+        }
+        "init" => {
+            *handle = duckpanel::init(string("key")?, options(opts)?);
+            return Ok(Value::Null);
+        }
+        "ttl_days" => {
+            return Ok(json!(duckpanel::ttl_days(
+                &c["ttl"],
+                decode(&c["time_ms"])?
+            )));
+        }
+        "close" => {
+            drop(handle.take());
+            return Ok(Value::Null);
+        }
+        "track" => client!().track(string("event")?, props("props")?, opts.get("ttl").cloned()),
+        "identify" => client!().identify(string("user_id")?),
+        "set" => client!().set_user_properties(props("props")?),
+        "set_once" => client!().set_once(props("props")?),
+        "register" => client!().register(props("props")?),
+        "add" => {
+            for (name, value) in props("props")? {
+                client!().increment(&name, Some(decode(&value)?));
+            }
+        }
+        "reset" => client!().reset(),
+        "opt_out" => client!().opt_out(),
+        "opt_in" => client!().opt_in(),
+        "has_opted_out" => return Ok(json!(client!().has_opted_out())),
+        "flush" | "background" => {
+            client!().flush();
+        }
+        "capture_error" => client!().capture_error(
+            &io::Error::other(string("message")?.to_owned()),
+            props("context")?,
+        ),
+        _ => return Err("unknown command"),
+    }
+    Ok(Value::Null)
+}

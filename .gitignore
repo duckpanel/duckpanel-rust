@@ -1,0 +1,6 @@
+.cache/
+.DS_Store
+progress.md
+PREFERENCES.md
+target/
+.env

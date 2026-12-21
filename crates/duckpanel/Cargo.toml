@@ -1,0 +1,22 @@
+[package]
+name = "duckpanel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["duckpanel"]
+description = "Product analytics and error reporting for Rust applications and servers"
+license = "MIT"
+repository = "https://github.com/duckpanel/duckpanel-rust"
+homepage = "https://github.com/duckpanel/duckpanel-rust"
+readme = "../../README.md"
+keywords = ["duckpanel", "analytics", "error-reporting", "rust"]
+categories = ["api-bindings"]
+include = ["/src/**", "/LICENSE", "/build.rs", "!/src/*_tests.rs"]
+
+[dependencies]
+flate2 = "1"
+serde = { version = "1", features = ["derive","rc"] }
+serde_json = { version = "1", features = ["raw_value"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+uuid = { version = "1", features = ["v4"] }
+url = "2"

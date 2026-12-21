@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/duckpanel", "crates/bevy_duckpanel", "crates/conformance-adapter", "crates/tauri-plugin-duckpanel"]
+resolver = "3"

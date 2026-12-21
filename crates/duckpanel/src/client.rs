@@ -1,0 +1,639 @@
+use crate::{
+    auto, queue::Queue, storage::Store, transport::Transport, ttl::Ttl, validation::validate_track,
+    wire::Event,
+};
+use serde_json::{Map, Value};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Condvar, Mutex, Weak},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub type Properties = Map<String, Value>;
+type Logger = Arc<dyn Fn(&str) + Send + Sync>;
+type BeforeSend = Arc<dyn Fn(Properties) -> Option<Properties> + Send + Sync>;
+#[derive(Clone)]
+pub struct Options {
+    #[doc(hidden)]
+    pub sdk_name: Option<&'static str>,
+    /// Set this to the server base URL.
+    pub endpoint: String,
+    pub flush_at: usize,
+    pub flush_interval: Duration,
+    pub max_queued_events: usize,
+    pub opt_out_by_default: bool,
+    pub ttl: Option<Value>,
+    pub capture_errors: bool,
+    pub environment: Option<String>,
+    pub before_send: Option<BeforeSend>,
+    pub release: Option<String>,
+    pub app_version: Option<String>,
+    pub storage_directory: Option<PathBuf>,
+    pub logger: Logger,
+    #[doc(hidden)]
+    pub request_timeout: Duration,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            sdk_name: Some(crate::SDK_NAME),
+            flush_at: 50,
+            flush_interval: Duration::from_secs(10),
+            max_queued_events: 10000,
+            opt_out_by_default: false,
+            ttl: None,
+            capture_errors: false,
+            environment: None,
+            before_send: None,
+            release: None,
+            app_version: None,
+            storage_directory: None,
+            logger: Arc::new(|line| {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "{line}");
+            }),
+            request_timeout: Duration::from_secs(30),
+        }
+    }
+}
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+impl Options {
+    fn lifetime(&self, input: Option<&Value>, time: i64) -> Option<Ttl> {
+        match Ttl::validate(input?, time) {
+            Ok(t) => Some(t),
+            Err(w) => {
+                (self.logger)(w);
+                None
+            }
+        }
+    }
+    fn resolve_endpoint(&mut self) -> Option<()> {
+        let value = Value::String(std::mem::take(&mut self.endpoint));
+        self.endpoint = crate::resolve_endpoint(Some(&value))
+            .inspect_err(|message| (self.logger)(message))
+            .ok()?
+            .to_owned();
+        Some(())
+    }
+    fn normalize(&mut self) {
+        for (name, n, min, max) in [
+            ("flush_at", &mut self.flush_at, 1, 500),
+            (
+                "max_queued_events",
+                &mut self.max_queued_events,
+                100,
+                100000,
+            ),
+        ] {
+            let value = (*n).clamp(min, max);
+            if *n != value {
+                (self.logger)(&format!("duckpanel: {name} out of range; using {value}"));
+                *n = value;
+            }
+        }
+        let interval = self
+            .flush_interval
+            .clamp(Duration::from_secs(1), Duration::from_secs(600));
+        if interval != self.flush_interval {
+            (self.logger)(&format!(
+                "duckpanel: flush_interval out of range; using {interval:?}"
+            ));
+            self.flush_interval = interval;
+        }
+    }
+}
+use uuid::Uuid;
+struct Session {
+    id: String,
+    last: i64,
+}
+impl Session {
+    fn new(time: i64) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            last: time,
+        }
+    }
+    fn touch(&mut self, time: i64) {
+        if time.saturating_sub(self.last) > 30 * 60 * 1000 {
+            *self = Self::new(time);
+        }
+        self.last = time;
+    }
+}
+enum Snapshot {
+    Immediate,
+    Coalesce,
+}
+
+struct State {
+    session: Session,
+    trail_epoch: u64,
+    trail: std::collections::VecDeque<Value>,
+    opted_out: bool,
+    queue: Queue,
+    deadline: Option<Instant>,
+    snapshot_deadline: Option<Instant>,
+    stopped: bool,
+    save_failed: bool,
+}
+struct Journal {
+    fatal: std::collections::VecDeque<Event>,
+    limiter: errors::Limiter,
+    identity: Option<String>,
+}
+struct Shared {
+    seq: std::sync::atomic::AtomicU64,
+    journal: Mutex<Journal>,
+    auto: Properties,
+    state: Mutex<State>,
+    changed: Condvar,
+    options: Options,
+    ttl: Option<Ttl>,
+    store: Option<Store>,
+}
+struct Handle(Arc<Shared>);
+#[derive(Clone)]
+pub struct Client(Arc<Handle>);
+
+static FIRST: Mutex<Weak<Handle>> = Mutex::new(Weak::new());
+
+/// Look up the shared client, warning through the supplied logger before init.
+pub fn current(warn: impl FnOnce(&str)) -> Option<Client> {
+    let client = FIRST.lock().unwrap().upgrade().map(Client);
+    if client.is_none() {
+        warn("duckpanel: call init first");
+    }
+    client
+}
+
+pub fn init(key: &str, options: Options) -> Option<Client> {
+    let mut slot = FIRST.lock().unwrap();
+    if let Some(first) = slot.upgrade() {
+        drop(slot);
+        (first.0.options.logger)("duckpanel: already initialized; ignoring second init");
+        return Some(Client(first));
+    }
+    let client = Client::new(key, options)?;
+    *slot = Arc::downgrade(&client.0);
+    Some(client)
+}
+impl Client {
+    fn shared(&self) -> &Shared {
+        &self.0.0
+    }
+    /// Create an independent client, separate from the shared init handle.
+    pub fn new(key: &str, mut options: Options) -> Option<Self> {
+        options.resolve_endpoint()?;
+        options.normalize();
+        let ttl = options.lifetime(options.ttl.as_ref(), now());
+        let store = Store::open(options.storage_directory.clone(), key).ok();
+        let mut queue = match store.as_ref().map(|s| s.load(options.logger.as_ref())) {
+            Some(Ok(q)) => q,
+            Some(Err(_)) => {
+                (options.logger)("duckpanel: unreadable state; starting empty");
+                Queue::default()
+            }
+            None => {
+                (options.logger)("duckpanel: storage unavailable; using memory");
+                Queue::default()
+            }
+        };
+        if queue.anon_id.is_empty() {
+            queue.anon_id = queue.distinct_id.clone();
+        }
+        let opted_out = queue.consent_out.unwrap_or(options.opt_out_by_default);
+        if opted_out {
+            queue.clear_work();
+        }
+        queue.limit(options.max_queued_events);
+        let deadline = (!queue.pending.is_empty()).then(Instant::now);
+        let transport = Transport::new(&options.endpoint, key, options.request_timeout);
+        let shared = Arc::new(Shared {
+            seq: std::sync::atomic::AtomicU64::new(queue.journal_seq),
+            journal: Mutex::new(Journal {
+                fatal: Default::default(),
+                limiter: Default::default(),
+                identity: (!opted_out).then(|| queue.distinct_id.clone()),
+            }),
+            auto: auto::properties(options.app_version.as_deref()),
+            state: Mutex::new(State {
+                session: Session::new(now()),
+                trail_epoch: 0,
+                trail: Default::default(),
+                opted_out,
+                queue,
+                deadline,
+                snapshot_deadline: None,
+                stopped: false,
+                save_failed: store.as_ref().is_some_and(Store::journal_disabled),
+            }),
+            changed: Condvar::new(),
+            options,
+            ttl,
+            store,
+        });
+        if shared.save(&mut shared.state.lock().unwrap()) {
+            shared.warn_storage();
+        }
+        if shared.options.capture_errors {
+            errors::install(&shared);
+        }
+        let worker = shared.clone();
+        if thread::Builder::new()
+            .spawn(move || worker.run(transport))
+            .is_err()
+        {
+            shared.state.lock().unwrap().stopped = true;
+            (shared.options.logger)("duckpanel: unable to start delivery thread");
+        }
+        Some(Self(Arc::new(Handle(shared))))
+    }
+    pub fn distinct_id(&self) -> String {
+        self.shared()
+            .state
+            .lock()
+            .unwrap()
+            .queue
+            .distinct_id
+            .clone()
+    }
+    pub fn has_opted_out(&self) -> bool {
+        self.shared().state.lock().unwrap().opted_out
+    }
+    fn update(
+        &self,
+        mut state: std::sync::MutexGuard<'_, State>,
+        snapshot: Snapshot,
+        change: impl FnOnce(&mut State) -> Result<(), &'static str>,
+    ) {
+        let shared = self.shared();
+        let result = change(&mut state);
+        let warn = (matches!(snapshot, Snapshot::Immediate) || state.snapshot_deadline.is_none())
+            && shared.save(&mut state);
+        drop(state);
+        shared.changed.notify_all();
+        if warn {
+            shared.warn_storage()
+        }
+        if let Err(msg) = result {
+            (shared.options.logger)(msg)
+        }
+    }
+    pub fn opt_out(&self) {
+        self.consent(true)
+    }
+    pub fn opt_in(&self) {
+        self.consent(false)
+    }
+    fn consent(&self, out: bool) {
+        self.update(
+            self.shared().state.lock().unwrap(),
+            Snapshot::Immediate,
+            |s| {
+                s.opted_out = out;
+                s.queue.consent_out = Some(out);
+                s.trail.clear();
+                s.trail_epoch = s.trail_epoch.wrapping_add(1);
+                if out {
+                    s.queue.clear_work();
+                    s.deadline = None;
+                }
+                Ok(())
+            },
+        )
+    }
+    pub fn reset(&self) {
+        self.update(
+            self.shared().state.lock().unwrap(),
+            Snapshot::Immediate,
+            |s| {
+                s.queue.anon_id = Uuid::new_v4().to_string();
+                s.queue.distinct_id = s.queue.anon_id.clone();
+                s.queue.registered.clear();
+                s.session = Session::new(now());
+                s.trail.clear();
+                s.trail_epoch = s.trail_epoch.wrapping_add(1);
+                Ok(())
+            },
+        )
+    }
+    pub fn register(&self, props: Properties) {
+        self.active(Snapshot::Immediate, |s| {
+            s.queue.registered.extend(props);
+            Ok(())
+        })
+    }
+    pub fn identify(&self, user_id: &str) {
+        self.active(Snapshot::Immediate, |s| {
+            if user_id.is_empty() {
+                return Err("duckpanel: identify() needs a user id, ignored");
+            }
+            if user_id == s.queue.distinct_id {
+                return Ok(());
+            }
+            s.queue.distinct_id = user_id.into();
+            let p = Properties::from_iter([(
+                "$anon_distinct_id".into(),
+                Value::String(s.queue.anon_id.clone()),
+            )]);
+            self.enqueue(s, "$identify", p, None)
+        })
+    }
+    pub fn set_user_properties(&self, props: Properties) {
+        self.user_update("$set", props)
+    }
+    pub fn set_once(&self, props: Properties) {
+        self.user_update("$set_once", props)
+    }
+    pub fn increment(&self, name: &str, by: Option<f64>) {
+        let amount = match by {
+            None => Value::from(1),
+            Some(n) if n.is_finite() => Value::from(n),
+            _ => {
+                self.active(Snapshot::Immediate, |_| {
+                    Err("duckpanel: increment needs a finite number, ignored")
+                });
+                return;
+            }
+        };
+        self.user_update("$add", Properties::from_iter([(name.into(), amount)]))
+    }
+    fn user_update(&self, key: &str, props: Properties) {
+        self.track(
+            key,
+            Properties::from_iter([(key.into(), Value::Object(props))]),
+            None,
+        )
+    }
+    fn active(&self, snapshot: Snapshot, f: impl FnOnce(&mut State) -> Result<(), &'static str>) {
+        let state = self.shared().state.lock().unwrap();
+        if !state.opted_out {
+            self.update(state, snapshot, f)
+        }
+    }
+    pub fn track(&self, event: &str, props: Properties, ttl: Option<Value>) {
+        self.active(Snapshot::Coalesce, |s| self.enqueue(s, event, props, ttl))
+    }
+    fn enqueue(
+        &self,
+        state: &mut State,
+        event: &str,
+        caller: Properties,
+        ttl: Option<Value>,
+    ) -> Result<(), &'static str> {
+        let shared = self.shared();
+        let time = now();
+        let mut props = state.queue.registered.clone();
+        props.extend(shared.auto.clone());
+        props.insert("$session_id".into(), state.session.id.clone().into());
+        props.extend(caller.clone());
+        if let Err(w) = validate_track(event, &props) {
+            state.queue.record_drop();
+            return Err(w);
+        }
+        state.session.touch(time);
+        if !caller.contains_key("$session_id") {
+            props.insert("$session_id".into(), state.session.id.clone().into());
+        }
+        self.queue_event(state, event, props, caller, ttl, time)
+    }
+
+    fn queue_event(
+        &self,
+        state: &mut State,
+        event: &str,
+        props: Properties,
+        caller: Properties,
+        ttl: Option<Value>,
+        time: i64,
+    ) -> Result<(), &'static str> {
+        let shared = self.shared();
+        let opts = &shared.options;
+        let mut crumb = serde_json::json!({"t":time,"kind":"event","message":event});
+        crumb["data"] = Value::Object(caller);
+        errors::fit_crumb(&mut crumb);
+        state.trail.push_back(crumb);
+        if state.trail.len() > 100 {
+            state.trail.pop_front();
+        }
+        let per_call = ttl
+            .filter(|_| !event.starts_with('$'))
+            .map(|v| Ttl::validate(&v, time))
+            .transpose();
+        let ttl_days = shared
+            .ttl
+            .into_iter()
+            .chain(per_call.ok().flatten())
+            .map(|t| t.event_days(time))
+            .min();
+        let distinct_id = state.queue.distinct_id.clone();
+        let event = Event {
+            event: event.into(),
+            time,
+            props,
+            distinct_id,
+            ttl_days,
+        };
+        if let Some(store) = &shared.store {
+            let _journal = shared.journal.lock().unwrap();
+            state.queue.journal_seq = shared.next_seq();
+            if store.append(state.queue.journal_seq, &event).is_ok() {
+                state
+                    .snapshot_deadline
+                    .get_or_insert_with(|| Instant::now() + Duration::from_millis(100));
+            } else {
+                // Fall back to a synchronous snapshot if journaling fails.
+                state.snapshot_deadline = None;
+            }
+        }
+        state.queue.pending.push_back(event);
+        state.queue.limit(opts.max_queued_events);
+        state
+            .deadline
+            .get_or_insert_with(|| Instant::now() + opts.flush_interval);
+        if state.queue.pending.len() >= opts.flush_at {
+            shared.build(state);
+            state.snapshot_deadline = None;
+        }
+        per_call.map(|_| ())
+    }
+    #[doc(hidden)]
+    pub fn start_flush(&self) {
+        let shared = self.shared();
+        let mut state = shared.state.lock().unwrap();
+        let warn = shared.start_flush(&mut state);
+        drop(state);
+        if warn {
+            shared.warn_storage();
+        }
+    }
+
+    /// Wait up to five seconds for currently due attempts. Retries continue in the background.
+    pub fn flush(&self) -> bool {
+        self.shared().flush(false)
+    }
+}
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.0.flush(true);
+    }
+}
+impl Shared {
+    fn next_seq(&self) -> u64 {
+        self.seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+    fn build(&self, state: &mut State) {
+        state.queue.build(
+            self.options.flush_at,
+            self.options.sdk_name.unwrap_or(crate::SDK_NAME),
+        );
+        state.deadline = None;
+    }
+    fn warn_storage(&self) {
+        (self.options.logger)("duckpanel: could not save state")
+    }
+    fn save(&self, state: &mut State) -> bool {
+        state.snapshot_deadline = None;
+        // Include fatal reports in every snapshot (including Drop), but keep them
+        // out of the live worker's queue until the next launch.
+        let mut journal = self.journal.lock().unwrap();
+        journal.identity = (!state.opted_out).then(|| state.queue.distinct_id.clone());
+        if state.opted_out {
+            journal.fatal.clear();
+        }
+        state.queue.journal_seq = self.seq.load(std::sync::atomic::Ordering::Relaxed);
+        let pending = state.queue.pending.len();
+        state.queue.pending.extend(journal.fatal.iter().cloned());
+        let failed = self
+            .store
+            .as_ref()
+            .is_some_and(|s| s.save(&state.queue).is_err());
+        state.queue.pending.truncate(pending);
+        let warn = failed && !state.save_failed;
+        state.save_failed = failed;
+        warn
+    }
+    fn start_flush(&self, state: &mut State) -> bool {
+        self.build(state);
+        let warn = self.save(state);
+        self.changed.notify_all();
+        warn
+    }
+    fn flush(&self, closing: bool) -> bool {
+        let start = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        let warn = self.start_flush(&mut state);
+        let cutoff = Instant::now();
+        let due = |s: &State| s.queue.outbox.iter().any(|b| b.due <= cutoff);
+        let (mut state, _) = self
+            .changed
+            .wait_timeout_while(
+                state,
+                Duration::from_secs(5).saturating_sub(start.elapsed()),
+                |s| !s.stopped && due(s),
+            )
+            .unwrap();
+        let done = !due(&state);
+        if closing {
+            state.stopped = true;
+            self.changed.notify_all();
+        }
+        drop(state);
+        if warn {
+            self.warn_storage()
+        }
+        done
+    }
+    fn run(&self, transport: Transport) {
+        let mut state = self.state.lock().unwrap();
+        while !state.stopped {
+            let now = Instant::now();
+            let flush_due = state.deadline.is_some_and(|t| t <= now);
+            if flush_due || state.snapshot_deadline.is_some_and(|t| t <= now) {
+                if flush_due {
+                    self.build(&mut state);
+                }
+                if self.save(&mut state) {
+                    drop(state);
+                    self.warn_storage();
+                    state = self.state.lock().unwrap();
+                }
+                continue;
+            }
+            if let Some(batch) = state.queue.outbox.iter().find(|b| b.due <= now) {
+                let body = batch.body.clone();
+                drop(state);
+                let retry = transport.should_retry(&body.bytes);
+                state = self.state.lock().unwrap();
+                if state.stopped {
+                    break;
+                }
+                // The in-flight batch may have been evicted or cleared while HTTP ran.
+                if state.queue.complete(&body, retry) {
+                    let warn = self.save(&mut state);
+                    self.changed.notify_all();
+                    if warn {
+                        drop(state);
+                        self.warn_storage();
+                        state = self.state.lock().unwrap();
+                    }
+                }
+                continue;
+            }
+            let next = state
+                .queue
+                .outbox
+                .iter()
+                .map(|b| b.due)
+                .chain(state.deadline)
+                .chain(state.snapshot_deadline)
+                .min();
+            state = match next {
+                Some(t) => {
+                    self.changed
+                        .wait_timeout(state, t.saturating_duration_since(Instant::now()))
+                        .unwrap()
+                        .0
+                }
+                None => self.changed.wait(state).unwrap(),
+            };
+        }
+    }
+}
+
+#[path = "errors.rs"]
+mod errors;
+pub use errors::StackFrame;
+#[cfg(test)]
+#[path = "identity_tests.rs"]
+mod identity_tests;
+
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod snapshot_tests;
+
+#[cfg(test)]
+impl Client {
+    pub(crate) fn panic_test(&self, locked: bool) {
+        let mut state = self.shared().state.lock().unwrap();
+        state
+            .trail
+            .push_back(serde_json::json!({"message":"before"}));
+        if locked {
+            panic!("failure");
+        }
+    }
+}
+
+#[path = "server.rs"]
+pub mod server;

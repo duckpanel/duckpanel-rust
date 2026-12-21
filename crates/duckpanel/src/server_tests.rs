@@ -1,0 +1,286 @@
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[test]
+fn scoped_requests_and_limits() {
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let w = warnings.clone();
+    let client = ServerClient::new(
+        "key",
+        ServerOptions {
+            endpoint: "http://127.0.0.1:0".into(),
+            shutdown_timeout_ms: 0,
+            default_props: Properties::from_iter([("base".into(), 1.into())]),
+            logger: Arc::new(move |_| {
+                w.fetch_add(1, Ordering::Relaxed);
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for id in [Value::Null, "".into(), 3.into()] {
+        client.track(id, "bad", Properties::new(), Default::default());
+    }
+    thread::scope(|s| {
+        for id in ["a", "b"] {
+            let ctx = client.context(id, Properties::from_iter([("request".into(), id.into())]));
+            s.spawn(move || {
+                ctx.track(
+                    "ok",
+                    Properties::new(),
+                    TrackOptions {
+                        time: Some(123),
+                        ..Default::default()
+                    },
+                )
+            });
+        }
+    });
+    client.track(
+        "a",
+        "overflow",
+        (0..253).map(|i| (i.to_string(), 1.into())).collect(),
+        Default::default(),
+    );
+    assert_eq!(warnings.load(Ordering::Relaxed), 4);
+    let state = client.shared().state.lock().unwrap();
+    assert_eq!(state.queue.pending.len(), 2);
+    for e in &state.queue.pending {
+        assert_eq!(e.props["request"], e.distinct_id);
+        assert_eq!(e.time, 123);
+        assert!(!e.props.contains_key("$session_id"));
+    }
+    drop(state);
+    client.shutdown();
+    client.flush();
+    assert!(warnings.load(Ordering::Relaxed) >= 5);
+}
+#[test]
+fn capture_sites() {
+    let c = ServerClient::new(
+        "key",
+        ServerOptions {
+            endpoint: "http://127.0.0.1:0".into(),
+            shutdown_timeout_ms: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let err = std::io::Error::other("oops");
+    c.capture_error(Some("a".into()), &err, Properties::new());
+    c.context("b", Properties::new())
+        .capture_error(&err, Properties::new());
+    let state = c.shared().state.lock().unwrap();
+    let p = &state.queue.pending;
+    assert_eq!(p[0].props["$trail"], serde_json::json!([]));
+    assert_ne!(
+        p[0].props["$frames"][0]["line"],
+        p[1].props["$frames"][0]["line"]
+    );
+}
+
+#[test]
+fn shared_init() {
+    assert!(ServerClient::current(|_| {}).is_none());
+    assert!(
+        ServerClient::init(
+            "key",
+            ServerOptions {
+                endpoint: "ftp://x".into(),
+                ..Default::default()
+            }
+        )
+        .is_none()
+    );
+    let options = ServerOptions {
+        endpoint: "http://127.0.0.1:0".into(),
+        ..Default::default()
+    };
+    let first = ServerClient::init("key", options.clone()).unwrap();
+    let second = ServerClient::init("other", options).unwrap();
+    assert!(Arc::ptr_eq(&first.0, &second.0));
+}
+
+#[test]
+fn capture_error_id_precedence() {
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let count = warnings.clone();
+    let client = ServerClient::new(
+        "key",
+        ServerOptions {
+            endpoint: "http://127.0.0.1:0".into(),
+            shutdown_timeout_ms: 0,
+            logger: Arc::new(move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let request = client.context("handle", Properties::new());
+    let error = std::io::Error::other("error");
+    request
+        .with_id("explicit")
+        .capture_error(&error, Properties::new());
+    request.capture_error(&error, Properties::new());
+    client.capture_error(None, &error, Properties::new());
+    assert_eq!(warnings.load(Ordering::Relaxed), 0);
+
+    for id in [Value::Null, "".into(), 3.into()] {
+        request.with_id(id).capture_error(&error, Properties::new());
+    }
+    assert_eq!(warnings.load(Ordering::Relaxed), 3);
+    let state = client.shared().state.lock().unwrap();
+    assert_eq!(state.queue.len(), 3);
+    for (i, id) in ["explicit", "handle", "$server"].iter().enumerate() {
+        let event = &state.queue.pending[i];
+        assert_eq!(event.event, "$error");
+        assert_eq!(event.distinct_id, *id);
+    }
+}
+
+#[test]
+fn invalid_error_id() {
+    let n = Arc::new(AtomicUsize::new(0));
+    let count = n.clone();
+    let c = ServerClient::new(
+        "key",
+        ServerOptions {
+            endpoint: "http://127.0.0.1:0".into(),
+            logger: Arc::new(move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for id in [Value::Null, "".into(), 3.into()] {
+        c.capture_error(Some(id), &std::io::Error::other("error"), Properties::new());
+    }
+    assert_eq!(n.load(Ordering::Relaxed), 3);
+    assert_eq!(c.shared().state.lock().unwrap().queue.len(), 0);
+}
+
+#[test]
+fn panic_preserves_unwind() {
+    let c = ServerClient::new(
+        "key",
+        ServerOptions {
+            endpoint: "http://127.0.0.1:0".into(),
+            capture_errors: true,
+            shutdown_timeout_ms: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(std::panic::catch_unwind(|| panic!("test")).is_err());
+    assert_server_panic(&c);
+}
+
+#[test]
+fn concurrent_panic_hooks() {
+    // Both installers use process-wide Once values. Start with neither installed.
+    const CHILD: &str = "DUCKPANEL_HOOK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("concurrent_panic_hooks")
+                .env(CHILD, "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("hooks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let device = Client::new(
+        "key",
+        Options {
+            endpoint: "http://127.0.0.1:0".into(),
+            storage_directory: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let server = ServerClient::new(
+        "key",
+        ServerOptions {
+            endpoint: "http://127.0.0.1:0".into(),
+            shutdown_timeout_ms: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Synchronize at installation so storage setup cannot stagger the calls.
+    let barrier = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            errors::install(&device.0.0);
+        });
+        barrier.wait();
+        install(&server.0);
+    });
+    assert!(std::panic::catch_unwind(|| panic!("test")).is_err());
+    let queue = device
+        .shared()
+        .store
+        .as_ref()
+        .unwrap()
+        .load(&|s| panic!("{s}"))
+        .unwrap();
+    drop(device);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(queue.pending.len(), 1);
+    assert_eq!(queue.pending[0].event, "$error");
+    assert_eq!(queue.pending[0].props["$error_message"], "test");
+    assert_server_panic(&server);
+}
+
+fn assert_server_panic(c: &ServerClient) {
+    let state = c.shared().state.lock().unwrap();
+    let batches = state
+        .queue
+        .outbox
+        .iter()
+        .map(|b| b.body.clone())
+        .collect::<Vec<_>>();
+    drop(state);
+    assert!(batches.iter().any(|b| {
+        let body: Value =
+            serde_json::from_reader(flate2::read::GzDecoder::new(&b.bytes[..])).unwrap();
+        body["events"].as_array().unwrap().iter().any(|e| {
+            e["distinct_id"] == "$server"
+                && e["props"]["$handled"] == false
+                && e["props"]["$error_message"] == "test"
+        })
+    }));
+}
+
+#[test]
+fn context_overrides_automatic_properties_on_track_and_error() {
+    let client = ServerClient::new(
+        "key",
+        ServerOptions {
+            endpoint: "http://127.0.0.1:0".into(),
+            shutdown_timeout_ms: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ctx = client.context(
+        "request",
+        Properties::from_iter([("$runtime".into(), "custom".into())]),
+    );
+    ctx.track("event", Properties::new(), Default::default());
+    ctx.capture_error(&std::io::Error::other("error"), Properties::new());
+    let state = client.shared().state.lock().unwrap();
+    let events = &state.queue.pending;
+    let track = events[0].props["$runtime"].clone();
+    let error = events[1].props["$runtime"].clone();
+    drop(state);
+    assert_eq!(track, "custom");
+    assert_eq!(error, "custom");
+}
