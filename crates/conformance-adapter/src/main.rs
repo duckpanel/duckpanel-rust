@@ -7,6 +7,17 @@ use std::{
     time::Duration,
 };
 
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const CRASH: Option<fn() -> !> = Some(duckpanel::trigger_crash);
+#[cfg(not(all(
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+const CRASH: Option<fn() -> !> = None;
+
 #[derive(Default)]
 struct Adapter {
     client: Option<Client>,
@@ -31,11 +42,24 @@ impl Adapter {
 }
 
 fn main() -> io::Result<()> {
+    let mut capabilities = vec![
+        "storage",
+        "sync_storage",
+        "instances",
+        "exceptions",
+        "await_flush",
+        "gzip",
+        "dev_environment",
+        "logs",
+    ];
+    if CRASH.is_some() {
+        capabilities.push("native_frames");
+    }
     let hello = json!({"hello": {
         "sdk": duckpanel::SDK_NAME,
         "version": duckpanel::SDK_VERSION,
         "contract": "1.3",
-        "capabilities": ["storage","sync_storage","instances","exceptions","await_flush","gzip","dev_environment","logs","native_frames"],
+        "capabilities": capabilities,
         "skips": {
             "C-PLAT-1": "The headless core has no device metadata provider.",
             "C-PLAT-5": "The library cannot read the caller's package version.",
@@ -61,9 +85,9 @@ fn main() -> io::Result<()> {
             Err(error) => json!({"id":id,"ok":false,"error":error}),
         };
         println!("{response}");
-        if command["cmd"] == "crash" {
+        if let (Some("crash"), Some(crash)) = (command["cmd"].as_str(), CRASH) {
             io::stdout().flush()?;
-            duckpanel::trigger_crash();
+            crash();
         }
         if command["cmd"] == "close" {
             break;
@@ -203,6 +227,7 @@ fn execute(c: &Value, adapter: &mut Adapter) -> Result<Value, &'static str> {
                 decode(&c["time_ms"])?
             )));
         }
+        "crash" if CRASH.is_none() => return Err("native crashes not supported"),
         "crash" => {}
         "close" => {
             drop(adapter.client.take());
