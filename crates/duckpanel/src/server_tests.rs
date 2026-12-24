@@ -266,6 +266,7 @@ fn assert_server_panic(c: &ServerClient) {
             e["distinct_id"] == "$server"
                 && e["props"]["$mechanism"] == "exception"
                 && e["props"]["$handled"] == false
+                && e["props"]["$fatal"] == false
                 && e["props"]["$error_message"] == "test"
         })
     }));

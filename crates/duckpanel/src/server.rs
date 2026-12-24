@@ -385,7 +385,8 @@ impl ServerContext {
         let s = self.client.shared();
         p.insert("$trail".into(), json!([]));
         p.insert("$handled".into(), handled.into());
-        p.insert("$fatal".into(), (!handled).into());
+        // A panic is fatal on a server only when the build aborts; with unwind it may be caught.
+        p.insert("$fatal".into(), (!handled && cfg!(panic = "abort")).into());
         p.insert("$repeats".into(), json!(u64::MAX));
         let mut props = self.merged_props(p.clone());
         if props.len() > 255 || errors::size(&props) > errors::MAX {

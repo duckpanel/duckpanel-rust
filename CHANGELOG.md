@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Server panic reports from `capture_errors` now send `$fatal: false` unless the build aborts on panic, because an unwinding panic may still be caught.
 - Measure custom timings with device `time` and `time_end` or independent server timer handles from `ServerClient::time` and `ServerContext::time`.
 - Use `screen` to record a breadcrumb and include `$screen_name` on device errors. Use `route_name` to normalise paths.
 - Error reports include `$mechanism`. Runtime columns move from one-based to zero-based. Missing or zero runtime columns are omitted. Caller-supplied frames stay unchanged.
