@@ -61,6 +61,7 @@ pub struct Options {
     pub opt_out_by_default: bool,
     pub ttl: Option<Value>,
     pub performance: PerformanceOptions,
+    pub hang_threshold: Duration,
     pub performance_sample_rate: f64,
     /// Monotonic milliseconds for tests.
     #[doc(hidden)]
@@ -86,6 +87,7 @@ impl Default for Options {
             opt_out_by_default: false,
             ttl: None,
             performance: PerformanceOptions::default(),
+            hang_threshold: Duration::from_millis(500),
             performance_sample_rate: 1.0,
             monotonic_clock: None,
             capture_errors: false,
@@ -202,6 +204,8 @@ impl State {
 
 #[derive(Default)]
 struct Perf {
+    screen_loads: std::collections::VecDeque<f64>,
+    last_hang: Option<f64>,
     window: summaries::Window,
     screen: Option<String>,
 }
@@ -267,6 +271,10 @@ impl Client {
     pub fn new(key: &str, mut options: Options) -> Option<Self> {
         options.resolve_endpoint()?;
         options.normalize();
+        if options.hang_threshold < Duration::from_millis(250) {
+            options.hang_threshold = Duration::from_millis(250);
+            (options.logger)("duckpanel: hang_threshold below minimum; using 250 ms");
+        }
         let rate = options.performance_sample_rate;
         if !(0.0..=1.0).contains(&rate) {
             let value = if rate.is_finite() {
@@ -382,6 +390,78 @@ impl Client {
     }
 
     #[doc(hidden)]
+    pub fn monotonic_ms(&self) -> f64 {
+        (self.shared().clock)()
+    }
+    #[doc(hidden)]
+    pub fn record_app_start(&self, ms: f64, warm: bool) {
+        if !self.measures(PerformanceKind::AppStart)
+            || !self.shared().valid_duration(ms)
+            || ms.round() > 60_000.
+        {
+            return;
+        }
+        let kind = if warm { "warm" } else { "cold" };
+        self.record_duration("$app_start", ms, Some(("$start_kind", kind.into())));
+    }
+    #[doc(hidden)]
+    pub fn record_screen_load(&self, ms: f64) {
+        if !self.measures(PerformanceKind::ScreenLoad)
+            || !self.shared().valid_duration(ms)
+            || ms.round() > 60_000.
+        {
+            return;
+        }
+        let mut perf = self.shared().perf.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(screen) = perf.screen.clone() else {
+            return;
+        };
+        let now = self.monotonic_ms();
+        while perf
+            .screen_loads
+            .front()
+            .is_some_and(|t| now - t >= 60_000.)
+        {
+            perf.screen_loads.pop_front();
+        }
+        if perf.screen_loads.len() >= 60 {
+            return;
+        }
+        perf.screen_loads.push_back(now);
+        drop(perf);
+        self.record_duration("$screen_load", ms, Some(("$screen_name", screen)));
+    }
+    #[doc(hidden)]
+    pub fn record_hang(&self, ms: f64) {
+        if !self.measures(PerformanceKind::Hangs)
+            || !self.shared().valid_duration(ms)
+            || ms.round() / 1000. < self.shared().options.hang_threshold.as_secs_f64()
+        {
+            return;
+        }
+        let mut perf = self.shared().perf.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.monotonic_ms();
+        if perf.last_hang.is_some_and(|t| now - t < 10_000.) {
+            return;
+        }
+        perf.last_hang = Some(now);
+        let screen = perf.screen.clone();
+        drop(perf);
+        self.record_duration("$hang", ms, screen.map(|name| ("$screen_name", name)));
+    }
+    fn record_duration(&self, event: &str, ms: f64, extra: Option<(&str, String)>) {
+        self.active(Snapshot::Coalesce, |state| {
+            let mut fields =
+                Properties::from_iter([("$duration_ms".into(), (ms.round() as u64).into())]);
+            if let Some((key, value)) = extra {
+                fields.insert(key.into(), value.into());
+            }
+            self.shared()
+                .queue_performance(state, event, fields, Properties::new(), false)
+        })
+    }
+
+    #[doc(hidden)]
     pub fn record_frame(&self, ms: f64) {
         if self.measures(PerformanceKind::Frames) {
             let shared = self.shared();
@@ -428,11 +508,11 @@ impl Client {
         if shared.opted_out.load(Ordering::Relaxed) {
             return;
         }
-        let opening = shared.open_window();
+        shared.open_window();
         perf.window.call((endpoint.into(), method), ms, status);
         drop(perf);
-        if opening {
-            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.summary_deadline.is_none() {
             shared.arm_summary(&mut state);
             shared.changed.notify_all();
         }

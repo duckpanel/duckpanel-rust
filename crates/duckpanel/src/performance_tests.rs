@@ -475,6 +475,7 @@ fn frames_without_client_locks() {
         scope.spawn(move || {
             for _ in 0..100_000 {
                 client.record_frame(16.);
+                client.record_hang(499.);
             }
             let _ = done.send(());
         });
@@ -553,5 +554,145 @@ fn frames_drain_before_screen_change() {
         assert_eq!(events[i].event, "$frame_stats");
         assert_eq!(events[i].props["$scene"], *scene);
         assert_eq!(events[i].props["$buckets"][i], 1);
+    }
+}
+
+#[test]
+fn call_arms_frame_window_without_watcher() {
+    let c = Probe::default().client();
+    c.record_frame(16.);
+    c.record_call("api", "GET", 10., Some(200));
+    assert!(c.summary_deadline().is_some());
+}
+
+#[test]
+fn app_start_fields_and_limits() {
+    let p = Probe::default();
+    let c = p.client();
+    c.register(Properties::from_iter([("plan".into(), "pro".into())]));
+    c.record_app_start(812., false);
+    c.record_app_start(60001., true);
+    p.warnings(0);
+    c.record_app_start(-1., false);
+    p.warnings(1);
+    let events = pending(&c);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event, "$app_start");
+    let mut expected = json!({"$duration_ms":812,"$start_kind":"cold","$app_version":"4","$session_id":c.shared().state.lock().unwrap().session.id});
+    for key in ["$platform", "$os", "$os_version", "$device_model"] {
+        if let Some(v) = c.shared().auto.get(key) {
+            expected[key] = v.clone();
+        }
+    }
+    assert_eq!(json!(events[0].props), expected);
+}
+
+#[test]
+fn screen_load_rolling_limit() {
+    let p = Probe::default();
+    let mut opts = p.options();
+    opts.flush_at = 100;
+    let c = Client::new("k", opts).unwrap();
+    c.record_screen_load(1.);
+    c.screen("Home");
+    c.record_screen_load(60001.);
+    assert!(pending(&c).is_empty());
+    c.record_screen_load(240.);
+    for _ in 0..60 {
+        c.record_screen_load(10.);
+    }
+    let events = pending(&c);
+    assert_eq!(events.len(), 60);
+    assert_eq!(events[0].event, "$screen_load");
+    assert_eq!(events[0].props["$screen_name"], "Home");
+    assert_eq!(events[0].props["$duration_ms"], 240);
+    p.advance(60000.);
+    assert_eq!(c.monotonic_ms(), 60000.);
+    c.record_screen_load(10.);
+    assert_eq!(pending(&c).len(), 61);
+    p.warnings(0);
+}
+
+#[test]
+fn hang_threshold_and_spacing() {
+    let p = Probe::default();
+    let c = p.client();
+    c.screen("Feed");
+    for ms in [499., 600., 600.] {
+        c.record_hang(ms);
+    }
+    let events = pending(&c);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event, "$hang");
+    assert_eq!(events[0].props["$duration_ms"], 600);
+    assert_eq!(events[0].props["$screen_name"], "Feed");
+    p.advance(10000.);
+    c.record_hang(700.);
+    assert_eq!(pending(&c)[1].props["$duration_ms"], 700);
+    let mut opts = p.options();
+    opts.hang_threshold = Duration::from_millis(100);
+    let c = Client::new("k", opts).unwrap();
+    assert!(p.warnings.lock().unwrap()[0].contains("hang_threshold"));
+    p.warnings(1);
+    c.record_hang(260.);
+    p.advance(10000.);
+    c.record_hang(240.);
+    let events = pending(&c);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].props["$duration_ms"], 260);
+    assert!(!events[0].props.contains_key("$screen_name"));
+}
+
+#[test]
+fn recorder_switches_and_sampling() {
+    let p = Probe::default();
+    for enabled in [false, true] {
+        let mut opts = p.options();
+        opts.performance.app_start = enabled;
+        opts.performance.hangs = enabled;
+        opts.performance.screen_load = enabled;
+        if enabled {
+            opts.performance_sample_rate = 0.;
+        }
+        let c = Client::new("k", opts).unwrap();
+        c.screen("A");
+        c.record_app_start(100., true);
+        c.record_screen_load(100.);
+        c.record_hang(500.);
+        let events = pending(&c);
+        if enabled {
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].event, "$app_start");
+            assert_eq!(events[0].props["$start_kind"], "warm");
+            assert_eq!(events[1].event, "$hang");
+        } else {
+            assert!(events.is_empty());
+        }
+    }
+}
+
+#[test]
+fn recorder_validation_and_rounding() {
+    let p = Probe::default();
+    let c = p.client();
+    c.screen("A");
+    for ms in [-1., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        c.record_app_start(ms, false);
+        c.record_screen_load(ms);
+        c.record_hang(ms);
+        p.warnings(3);
+    }
+    assert!(pending(&c).is_empty());
+    for ms in [0.5, 2.5] {
+        c.record_app_start(ms, false);
+        c.record_screen_load(ms);
+        c.record_hang(500. + ms);
+        p.advance(10000.);
+    }
+    let events = pending(&c);
+    assert_eq!(events.len(), 6);
+    for (event, ms) in events.iter().zip([1, 1, 501, 3, 3, 503]) {
+        assert_eq!(event.props["$duration_ms"], ms);
+        assert!(event.props.contains_key("$session_id"));
     }
 }
