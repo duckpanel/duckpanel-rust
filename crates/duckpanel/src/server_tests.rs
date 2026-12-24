@@ -173,18 +173,28 @@ fn invalid_error_id() {
 
 #[test]
 fn panic_preserves_unwind() {
+    // before_send sees the same $fatal the event sends.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hook = seen.clone();
     let c = ServerClient::new(
         "key",
         ServerOptions {
             endpoint: "http://127.0.0.1:0".into(),
             capture_errors: true,
             shutdown_timeout_ms: 0,
+            before_send: Some(Arc::new(move |r| {
+                hook.lock().unwrap().push(r["$fatal"].clone());
+                Some(r)
+            })),
             ..Default::default()
         },
     )
     .unwrap();
     assert!(std::panic::catch_unwind(|| panic!("test")).is_err());
     assert_server_panic(&c);
+    // Release the lock first: a failing assert panics, and the hook would wait on it.
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen, vec![Value::Bool(false)]);
 }
 
 #[test]

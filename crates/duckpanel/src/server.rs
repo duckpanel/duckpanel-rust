@@ -376,7 +376,7 @@ impl ServerContext {
             vec![frame],
             context,
             Default::default(),
-            true,
+            (true, false),
         ) {
             self.report(distinct_id, report, true);
         }
@@ -385,7 +385,6 @@ impl ServerContext {
         let s = self.client.shared();
         p.insert("$trail".into(), json!([]));
         p.insert("$handled".into(), handled.into());
-        // A panic is fatal on a server only when the build aborts; with unwind it may be caught.
         p.insert("$fatal".into(), (!handled && cfg!(panic = "abort")).into());
         p.insert("$repeats".into(), json!(u64::MAX));
         let mut props = self.merged_props(p.clone());
@@ -598,7 +597,8 @@ fn install(handle: &Arc<Handle>) {
                     frames,
                     Properties::new(),
                     Default::default(),
-                    false,
+                    // Fatal only when the build aborts; with unwind the panic may be caught.
+                    (false, cfg!(panic = "abort")),
                 ) {
                     client
                         .request(SERVER_ID)

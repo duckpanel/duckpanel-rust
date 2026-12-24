@@ -236,7 +236,7 @@ impl Client {
             frames,
             context,
             (trail, screen),
-            true,
+            (true, false),
         ) else {
             return;
         };
@@ -465,7 +465,7 @@ pub(super) fn build_report(
     frames: Vec<StackFrame>,
     context: Properties,
     (trail, screen): (std::collections::VecDeque<Value>, Option<String>),
-    handled: bool,
+    (handled, fatal): (bool, bool),
 ) -> Option<(Properties, String)> {
     if CAPTURING.with(|v| v.replace(true)) {
         return None;
@@ -479,7 +479,7 @@ pub(super) fn build_report(
             .collect();
         cut(&mut message, 8192);
         let Value::Object(mut p) = json!({
-            "$mechanism":"exception","$error_type":name,"$error_message":message,"$handled":handled,"$fatal":!handled,
+            "$mechanism":"exception","$error_type":name,"$error_message":message,"$handled":handled,"$fatal":fatal,
             "$frames":frames,"$trail":trail,"$repeats":0,
             "$environment":opts.environment.as_deref().unwrap_or("production")
         }) else {
