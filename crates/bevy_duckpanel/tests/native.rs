@@ -38,15 +38,19 @@ fn native_defaults() {
             options: Options {
                 storage_directory: Some(dir.clone()),
                 endpoint: "http://127.0.0.1:0".into(),
-                capture_errors: mode != "off",
-                native_crashes: (mode == "disabled").then_some(false),
+                capture_errors: matches!(mode.as_str(), "default" | "disabled"),
+                native_crashes: match mode.as_str() {
+                    "enabled" => Some(true),
+                    "disabled" => Some(false),
+                    _ => None,
+                },
                 ..Default::default()
             },
         });
         let after = segv_handler();
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
-        if mode == "default" {
+        if mode == "default" || mode == "enabled" {
             assert_ne!(after, 0);
             assert_ne!(after, before)
         } else {
@@ -54,7 +58,7 @@ fn native_defaults() {
         }
         return;
     }
-    for mode in ["disabled", "off", "default"] {
+    for mode in ["disabled", "off", "default", "enabled"] {
         assert!(
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "native_defaults"])

@@ -376,6 +376,10 @@ mod hangs {
     use std::{process::Command, thread};
 
     fn app(dir: &Path) -> App {
+        configured_app(dir, Options::default())
+    }
+
+    fn configured_app(dir: &Path, options: Options) -> App {
         let mut app = App::new();
         app.add_plugins(DuckpanelPlugin {
             key: "test".into(),
@@ -384,7 +388,7 @@ mod hangs {
                 storage_directory: Some(dir.into()),
                 capture_errors: true,
                 flush_interval: Duration::from_secs(600),
-                ..Default::default()
+                ..options
             },
         });
         app.update();
@@ -415,6 +419,32 @@ mod hangs {
     fn directory(case: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("../../target/hang-{case}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn hang_error_respects_threshold() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = directory("threshold");
+        let mut app = configured_app(
+            &dir,
+            Options {
+                hang_threshold: Duration::from_secs(2),
+                hang_error: Duration::from_secs(1),
+                ..Default::default()
+            },
+        );
+        app.add_systems(Update, |_: &mut World| stuck(1500));
+        app.update();
+        let saved = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|x| x == "hang"));
+        app.world().resource::<Duckpanel>().start_flush();
+        drop(app);
+        let errors = events(&dir, "$error");
+        fs::remove_dir_all(dir).unwrap();
+        assert!(!saved, "saved a hang below hang_threshold");
+        assert!(errors.is_empty());
     }
 
     #[test]

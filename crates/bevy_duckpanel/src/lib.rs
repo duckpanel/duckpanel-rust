@@ -175,9 +175,9 @@ impl std::ops::Deref for Duckpanel {
 impl Plugin for DuckpanelPlugin {
     fn build(&self, app: &mut App) {
         let mut options = self.options.clone();
-        options.native_crashes = options
-            .capture_errors
-            .then_some(options.native_crashes.unwrap_or(true));
+        if options.capture_errors && options.native_crashes.is_none() {
+            options.native_crashes = Some(true);
+        }
         options.sdk_name = Some("bevy");
         let Some(client) = duckpanel::init(&self.key, options) else {
             return;
@@ -186,7 +186,16 @@ impl Plugin for DuckpanelPlugin {
         client.watch_frames();
         let active_start = Arc::new(AtomicU64::new(IDLE));
         if client.hang_errors_on() {
-            watch_hangs(&client, active_start.clone(), self.options.hang_error);
+            // Match the core's minimum hang threshold and error delay.
+            let threshold = self
+                .options
+                .hang_threshold
+                .max(std::time::Duration::from_millis(250));
+            watch_hangs(
+                &client,
+                active_start.clone(),
+                self.options.hang_error.max(threshold),
+            );
         }
         if self.options.capture_errors {
             app.add_systems(bevy_app::PreStartup, install_handler);
