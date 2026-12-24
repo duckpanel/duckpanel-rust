@@ -296,3 +296,74 @@ fn context_overrides_automatic_properties_on_track_and_error() {
     assert_eq!(track, "custom");
     assert_eq!(error, "custom");
 }
+
+#[test]
+fn server_timer_handles() {
+    let clock = Arc::new(Mutex::new(10.0));
+    let now = clock.clone();
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let w = warnings.clone();
+    let client = ServerClient::new(
+        "key",
+        ServerOptions {
+            endpoint: "http://127.0.0.1:0".into(),
+            shutdown_timeout_ms: 0,
+            default_props: Properties::from_iter([("plan".into(), "pro".into())]),
+            ttl: Some(json!({"days": 7})),
+            monotonic_clock: Some(Arc::new(move || *now.lock().unwrap())),
+            logger: Arc::new(move |message| {
+                assert!(message.starts_with("duckpanel: "));
+                w.fetch_add(1, Ordering::Relaxed);
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ctx = client.context("u-9", Properties::from_iter([("ctx".into(), 1.into())]));
+    let timer: crate::ServerTimer = ctx.time("job").unwrap();
+    *clock.lock().unwrap() = 50.0;
+    timer.end(Properties::from_iter([("ok".into(), true.into())]));
+    timer.end(Properties::new());
+    assert_eq!(warnings.load(Ordering::Relaxed), 1);
+    assert!(client.time(Value::Null, "x").is_none());
+    assert!(client.time("", "x").is_none());
+    assert!(ctx.time("").is_none());
+    assert!(ctx.time(&"a".repeat(256)).is_none());
+    assert_eq!(warnings.load(Ordering::Relaxed), 5);
+    for ms in [86_400_001.0, -1.0, -0.1, f64::NAN, f64::INFINITY, 0.5] {
+        *clock.lock().unwrap() = 0.0;
+        let timer = client.time("u", "x").unwrap();
+        *clock.lock().unwrap() = ms;
+        timer.end(Properties::new());
+    }
+    assert_eq!(warnings.load(Ordering::Relaxed), 10);
+    ctx.time("x")
+        .unwrap()
+        .end(Properties::from_iter([("$custom".into(), true.into())]));
+    ctx.time("x")
+        .unwrap()
+        .end((0..256).map(|i| (i.to_string(), true.into())).collect());
+    assert_eq!(warnings.load(Ordering::Relaxed), 12);
+    {
+        let state = client.shared().state.lock().unwrap();
+        let events = &state.queue.pending;
+        assert_eq!(events.len(), 2);
+        let e = &events[0];
+        assert_eq!(e.event, "$timing");
+        assert_eq!(e.distinct_id, "u-9");
+        assert_eq!(e.ttl_days, Some(7));
+        assert_eq!(e.props["$name"], "job");
+        assert_eq!(e.props["$duration_ms"], 40);
+        assert_eq!(e.props["ok"], true);
+        assert_eq!(e.props["$platform"], "server");
+        assert_eq!(e.props["$runtime"], "rust");
+        for key in ["plan", "ctx", "$session_id"] {
+            assert!(!e.props.contains_key(key));
+        }
+        assert_eq!(events[1].props["$duration_ms"], 1);
+    }
+    client.shutdown();
+    let before = warnings.load(Ordering::Relaxed);
+    assert!(client.time("u", "x").is_none());
+    assert_eq!(warnings.load(Ordering::Relaxed), before + 1);
+}

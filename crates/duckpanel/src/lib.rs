@@ -34,7 +34,7 @@ pub fn ttl_days(value: &serde_json::Value, time_ms: i64) -> Option<u32> {
     ttl::Ttl::parse(value).map(|ttl| ttl.days_at(time_ms))
 }
 pub use client::server::{
-    ServerClient, ServerContext, ServerOptions, ShutdownReport, TrackOptions,
+    ServerClient, ServerContext, ServerOptions, ServerTimer, ShutdownReport, TrackOptions,
 };
 
 #[test]

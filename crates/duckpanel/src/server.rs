@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
 pub struct ServerOptions {
@@ -15,6 +16,9 @@ pub struct ServerOptions {
     pub logger: Logger,
     pub request_timeout: Duration,
     pub default_props: Properties,
+    /// Monotonic milliseconds for tests.
+    #[doc(hidden)]
+    pub monotonic_clock: Option<MonotonicClock>,
     pub shutdown_timeout_ms: i64,
 }
 impl Default for ServerOptions {
@@ -33,6 +37,7 @@ impl Default for ServerOptions {
             logger: o.logger,
             request_timeout: o.request_timeout,
             default_props: Properties::new(),
+            monotonic_clock: None,
             shutdown_timeout_ms: 5000,
         }
     }
@@ -58,6 +63,7 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     opts: Options,
+    clock: MonotonicClock,
     defaults: Properties,
     auto: Properties,
     ttl: Option<Ttl>,
@@ -71,6 +77,54 @@ pub struct ServerContext {
     client: ServerClient,
     id: Value,
     props: Properties,
+}
+
+pub struct ServerTimer {
+    client: ServerClient,
+    distinct_id: String,
+    name: String,
+    start: f64,
+    ended: AtomicBool,
+}
+
+impl ServerTimer {
+    pub fn end(&self, mut props: Properties) {
+        let s = self.client.shared();
+        if self.ended.swap(true, Ordering::Relaxed) {
+            return (s.opts.logger)("duckpanel: timer already ended");
+        }
+        let duration = ((s.clock)() - self.start).round();
+        if duration.is_sign_negative() || !(0.0..=86_400_000.0).contains(&duration) {
+            return (s.opts.logger)("duckpanel: duration outside 0 to 24 hours; timing dropped");
+        }
+        if props.keys().any(|key| key.starts_with('$')) {
+            return (s.opts.logger)(
+                "duckpanel: timing property names starting with $ are reserved",
+            );
+        }
+        props.extend(s.auto.clone());
+        props.insert("$name".into(), self.name.clone().into());
+        props.insert("$duration_ms".into(), (duration as u64).into());
+        if let Err(w) = crate::validation::validate_event("$timing", &props) {
+            s.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .queue
+                .record_drop();
+            return (s.opts.logger)(w);
+        }
+        let time = now();
+        s.enqueue(
+            Event {
+                event: "$timing".into(),
+                distinct_id: self.distinct_id.clone(),
+                time,
+                props,
+                ttl_days: s.ttl.map(|ttl| ttl.event_days(time)),
+            },
+            None,
+        );
+    }
 }
 
 static FIRST: Mutex<Weak<Handle>> = Mutex::new(Weak::new());
@@ -129,6 +183,10 @@ impl ServerClient {
         let transport = Transport::new(&opts.endpoint, key, opts.request_timeout);
         let shared = Arc::new(Shared {
             opts,
+            clock: o.monotonic_clock.unwrap_or_else(|| {
+                let start = Instant::now();
+                Arc::new(move || start.elapsed().as_secs_f64() * 1000.0)
+            }),
             defaults: o.default_props,
             auto,
             ttl,
@@ -159,6 +217,9 @@ impl ServerClient {
     }
     fn request(&self, id: impl Into<Value>) -> ServerContext {
         self.context(id, Properties::new())
+    }
+    pub fn time(&self, distinct_id: impl Into<Value>, name: &str) -> Option<ServerTimer> {
+        self.request(distinct_id).time(name)
     }
     pub fn track(
         &self,
@@ -214,6 +275,20 @@ impl ServerContext {
             return None;
         };
         Some((s, id.into()))
+    }
+    pub fn time(&self, name: &str) -> Option<ServerTimer> {
+        let (s, distinct_id) = self.valid()?;
+        if name.is_empty() || name.chars().nth(255).is_some() {
+            (s.opts.logger)("duckpanel: timer name must contain 1 to 255 characters");
+            return None;
+        }
+        Some(ServerTimer {
+            client: self.client.clone(),
+            distinct_id,
+            name: name.into(),
+            start: (s.clock)(),
+            ended: AtomicBool::new(false),
+        })
     }
     fn merged_props(&self, props: Properties) -> Properties {
         let s = self.client.shared();
