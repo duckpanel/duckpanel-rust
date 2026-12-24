@@ -295,6 +295,18 @@ impl Client {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn wait_for_empty_outbox(&self) {
+        let shared = self.shared();
+        let (_state, timeout) = shared
+            .changed
+            .wait_timeout_while(shared.state.lock().unwrap(), Duration::from_secs(5), |s| {
+                !s.queue.outbox.is_empty()
+            })
+            .unwrap();
+        assert!(!timeout.timed_out(), "outbox did not drain");
+    }
+
     fn shared(&self) -> &Shared {
         &self.0.0
     }

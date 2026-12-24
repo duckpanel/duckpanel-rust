@@ -205,6 +205,7 @@ fn corrupt_state_clamps_ttl_timer_and_close() {
     assert_eq!(b["sdk"]["dropped"], 2);
     assert_eq!(b["events"][99]["ttl_days"], 4);
     assert_eq!(logs.lock().unwrap().len(), 1);
+    c.wait_for_empty_outbox();
     c.track("close", Default::default(), None);
     let join = thread::spawn(move || drop(c));
     let b = body(&s.answer(200));
