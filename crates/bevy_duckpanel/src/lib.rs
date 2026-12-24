@@ -3,7 +3,7 @@ use bevy_ecs::error::{BevyError, ErrorContext, ErrorHandler, FallbackErrorHandle
 use bevy_ecs::prelude::*;
 use bevy_window::{AppLifecycle, WindowFocused};
 use duckpanel::{Client, Options, PerformanceKind};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 pub use duckpanel::{Rect, Regions};
 use duckpanel::{ScreenshotRequest, encode_screenshot};
@@ -65,7 +65,8 @@ pub struct DuckpanelPlugin {
 
 #[derive(Resource)]
 pub struct Duckpanel {
-    client: Client,
+    client: Arc<Client>,
+    active_start: Arc<AtomicU64>,
     pending: Arc<Pending>,
     screen_changed: AtomicBool,
 }
@@ -174,11 +175,19 @@ impl std::ops::Deref for Duckpanel {
 impl Plugin for DuckpanelPlugin {
     fn build(&self, app: &mut App) {
         let mut options = self.options.clone();
+        options.native_crashes = options
+            .capture_errors
+            .then_some(options.native_crashes.unwrap_or(true));
         options.sdk_name = Some("bevy");
         let Some(client) = duckpanel::init(&self.key, options) else {
             return;
         };
+        let client = Arc::new(client);
         client.watch_frames();
+        let active_start = Arc::new(AtomicU64::new(IDLE));
+        if client.hang_errors_on() {
+            watch_hangs(&client, active_start.clone(), self.options.hang_error);
+        }
         if self.options.capture_errors {
             app.add_systems(bevy_app::PreStartup, install_handler);
         }
@@ -195,6 +204,7 @@ impl Plugin for DuckpanelPlugin {
         app.init_resource::<Frame>()
             .insert_resource(Duckpanel {
                 client,
+                active_start,
                 pending,
                 screen_changed: AtomicBool::new(false),
             })
@@ -203,6 +213,36 @@ impl Plugin for DuckpanelPlugin {
             .add_systems(First, start_frame)
             .add_systems(Last, end_frame);
     }
+}
+
+const IDLE: u64 = f64::NAN.to_bits();
+
+fn watch_hangs(client: &Arc<Client>, start: Arc<AtomicU64>, threshold: std::time::Duration) {
+    let handle = duckpanel::ThreadHandle::current();
+    let weak = Arc::downgrade(client);
+    let _ = std::thread::Builder::new()
+        .name("duckpanel-hang-watchdog".into())
+        .spawn(move || {
+            let mut sampled = IDLE;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let Some(client) = weak.upgrade() else { break };
+                let bits = start.load(Relaxed);
+                if bits == IDLE {
+                    sampled = IDLE;
+                } else if bits != sampled
+                    && client.monotonic_ms() - f64::from_bits(bits)
+                        >= threshold.as_secs_f64() * 1000.
+                {
+                    sampled = bits;
+                    if let Some(stack) = duckpanel::sample(&handle)
+                        && start.load(Relaxed) == bits
+                    {
+                        client.hang_stack(stack);
+                    }
+                }
+            }
+        });
 }
 
 #[derive(Resource, Default)]
@@ -218,6 +258,7 @@ struct Frame {
 impl Frame {
     fn start(&mut self, dp: &Duckpanel) {
         self.start = dp.monotonic_ms();
+        dp.active_start.store(self.start.to_bits(), Relaxed);
         self.updates = self.updates.saturating_add(1);
         if self.updates == 2 {
             dp.record_app_start(self.start, false);
@@ -263,6 +304,7 @@ fn end_frame(
     mut lifecycle: MessageReader<AppLifecycle>,
     mut exit: MessageReader<AppExit>,
 ) {
+    dp.active_start.store(IDLE, Relaxed);
     let mut background = false;
     for event in focus.read() {
         frame.unfocused = !event.focused;
@@ -327,6 +369,7 @@ mod tests {
             key: "test".into(),
             options: Options {
                 attach_screenshot,
+                capture_errors: true,
                 endpoint: "http://127.0.0.1:0".into(),
                 storage_directory: Some(dir.clone()),
                 monotonic_clock: Some(std::sync::Arc::new(|| 16.)),

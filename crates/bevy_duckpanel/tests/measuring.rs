@@ -17,8 +17,9 @@ use std::{
 #[derive(Resource, Default)]
 struct Work(i64);
 
+static LOCK: Mutex<()> = Mutex::new(());
+
 fn exercise(options: Options, run: impl FnOnce(&mut App, &AtomicI64, &Path)) {
-    static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(format!("../../target/measuring-{}", std::process::id()));
@@ -363,5 +364,133 @@ fn network_dropped_or_disabled() {
             finish(app, clock);
             assert!(events(dir, "$network_stats").is_empty());
         });
+    }
+}
+
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod hangs {
+    use super::*;
+    use std::{process::Command, thread};
+
+    fn app(dir: &Path) -> App {
+        let mut app = App::new();
+        app.add_plugins(DuckpanelPlugin {
+            key: "test".into(),
+            options: Options {
+                endpoint: "http://127.0.0.1:0".into(),
+                storage_directory: Some(dir.into()),
+                capture_errors: true,
+                flush_interval: Duration::from_secs(600),
+                ..Default::default()
+            },
+        });
+        app.update();
+        app
+    }
+
+    #[inline(never)]
+    fn stuck(ms: u64) {
+        thread::sleep(Duration::from_millis(ms));
+        std::hint::black_box(ms);
+    }
+
+    fn block(ms: u64) -> Vec<Value> {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = directory(&ms.to_string());
+        let mut app = app(&dir);
+        app.add_systems(Update, move |_: &mut World| stuck(ms));
+        app.update();
+        app.world().resource::<Duckpanel>().start_flush();
+        drop(app);
+        let metrics = events(&dir, "$hang");
+        let errors = events(&dir, "$error");
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(metrics.len(), 1);
+        errors
+    }
+
+    fn directory(case: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../target/hang-{case}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn short_block() {
+        assert!(block(1500).is_empty())
+    }
+
+    #[test]
+    fn long_block() {
+        let errors = block(2500);
+        assert_eq!(errors.len(), 1);
+        let e = &errors[0];
+        assert_eq!(e["$error_type"], "Hang");
+        assert_eq!(e["$mechanism"], "hang");
+        assert_eq!(e["$fatal"], false);
+        assert!(
+            e["$frames"].as_array().unwrap().iter().any(|f| {
+                // In-app frames carry addresses only, even on macOS.
+                {
+                    let start = stuck as *const () as u64;
+                    let addr = u64::from_str_radix(
+                        f["addr"].as_str().unwrap().trim_start_matches("0x"),
+                        16,
+                    )
+                    .unwrap();
+                    (start..start + 256).contains(&addr)
+                }
+            }),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn killed_hang() {
+        if let Some(dir) = std::env::var_os("BEVY_HANG_DIR") {
+            let mut app = app(Path::new(&dir));
+            app.add_systems(Update, |_: &mut World| -> () {
+                loop {
+                    thread::park()
+                }
+            });
+            app.update();
+            return;
+        }
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = directory("killed");
+        fs::create_dir(&dir).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "hangs::killed_hang"])
+            .env("BEVY_HANG_DIR", &dir)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let saved = loop {
+            if fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|x| x == "hang"))
+            {
+                break true;
+            }
+            if start.elapsed() > Duration::from_secs(12) {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let next = app(&dir);
+        next.world().resource::<Duckpanel>().start_flush();
+        drop(next);
+        let errors = events(&dir, "$error");
+        fs::remove_dir_all(dir).unwrap();
+        assert!(saved, "no saved hang");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["$error_type"], "Hang");
+        assert_eq!(errors[0]["$fatal"], true);
     }
 }
