@@ -113,6 +113,9 @@ The core measures nothing automatically. For integrations,
 Sampling applies per installation to screen loads, frames and network
 calls. Custom timings remain available at every rate.
 
+See what the plugins measure in [Bevy](crates/bevy_duckpanel/README.md#measuring)
+and [Tauri](crates/tauri-plugin-duckpanel/README.md#measuring).
+
 ## Offline storage
 
 The client appends each queued event to a local journal before returning.

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Measure cold and warm starts, update hangs and frame times per screen.
+- Measure screen loads with `Duckpanel::screen` or follow a resource with `duckpanel_screen`.
+- Time HTTP calls with `Duckpanel::request`.
+
 ## 0.1.0 (2026-12-21)
 
 - Added `DuckpanelPlugin` and the `Duckpanel` resource for Bevy 0.20, tested with 0.20.1.

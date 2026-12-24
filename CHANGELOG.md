@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Bevy and Tauri measure starts, screen loads, hangs and HTTP calls. Bevy also summarises frame times per screen.
+- The core records frames without locks. Plugins share internal recorders for starts, screen loads, hangs and requests.
+- Set `hang_threshold` to adjust hang detection and `network_name` to rename or omit endpoints.
+
 - Server panic reports from `capture_errors` now send `$fatal: false` unless the build aborts on panic, because an unwinding panic may still be caught.
 - Measure custom timings with device `time` and `time_end` or independent server timer handles from `ServerClient::time` and `ServerContext::time`.
 - Use `screen` to record a breadcrumb and include `$screen_name` on device errors. Use `route_name` to normalise paths.

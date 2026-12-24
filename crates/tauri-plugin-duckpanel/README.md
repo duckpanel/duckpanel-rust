@@ -36,8 +36,9 @@ for path prefixes and validation.
 ## Grant access
 
 In `src-tauri/capabilities/default.json`, add `duckpanel:default` to the
-permissions for trusted windows. This example grants all 12 commands to
-the window labelled `main`. Keep any other permissions your app needs.
+permissions for trusted windows. The default set includes the timing, screen,
+route, screen load and paint commands. This example grants all commands
+to the window labelled `main`. Keep any other permissions your app needs.
 
 ```json
 {
@@ -84,6 +85,45 @@ and `flush()` return promises that resolve to booleans.
 
 Each call invokes `plugin:duckpanel|<command>` using the snake_case name,
 for example `setUserProperties` invokes `plugin:duckpanel|set_user_properties`.
+
+## Measuring
+
+### From JavaScript
+
+- Call `await dp.time(name)` before an operation and `await dp.timeEnd(name, props)`
+  when it finishes. The properties are optional.
+- Call `await dp.screen("Cart")` for a named screen or `await dp.route(path)`
+  to use a normalised path. Both measure their own `$screen_load` from the
+  call until the next animation frame after the Rust command completes.
+- Use `await dp.routeName(path)` to get the normalised name without changing
+  the screen.
+
+Automatic route-change screen loads, web vitals, `fetch`/XHR timings and
+long tasks belong to the web SDK. The plugin does not forward them yet.
+Webviews provide no native frame timings, so the plugin sends no `$frame_stats`.
+
+### From Rust
+
+Cold `$app_start` runs from plugin setup to the first webview paint.
+An injected script estimates first paint with two successive animation
+frame callbacks. Only the first report per launch counts. Desktop apps
+do not report warm starts.
+
+A watchdog thread waits 100 ms between pings to the Rust main thread.
+It records `$hang` when the delay before a ping runs reaches
+`options.hang_threshold` (default 500 ms, minimum 250 ms). To filter out
+system sleep, it discards a cycle if its own wait overruns by at least
+half the threshold. Hang reports do not yet include a stack trace.
+
+Call `tauri_plugin_duckpanel::request(&app, method, url)` before sending
+an HTTP request from Rust. It returns `None` before setup. If it returns
+`Some(call)`, use `call.end(Some(status))` for a response or `call.end(None)`
+for no response. Only finished calls count towards `$network_stats`.
+Use `options.network_name` to rename or omit endpoints.
+
+Use `options.performance` to disable individual measurements.
+`options.performance_sample_rate` applies to screen loads and network
+calls. Cold starts and hangs are independent of the sample rate.
 
 ## Error capture
 
