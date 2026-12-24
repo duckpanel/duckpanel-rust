@@ -1,10 +1,6 @@
 use super::*;
 use std::ffi::{OsStr, c_void};
 
-// Seqlock over atomic ranges. A signal interrupting publication drops the
-// lookup instead of spinning on a writer that may be the interrupted thread.
-pub(super) static VERSION: AtomicUsize = AtomicUsize::new(0);
-
 struct Scan {
     counters: Option<(u64, u64)>,
     started: bool,
@@ -25,7 +21,7 @@ pub(super) fn refresh() {
     }
     if scan.started {
         *last = scan.counters;
-        VERSION.fetch_add(1, SeqCst);
+        TABLE.version.fetch_add(1, SeqCst);
     }
 }
 
@@ -51,8 +47,8 @@ unsafe extern "C" fn visit(
                 scan.counters = Some(current);
             }
             scan.started = true;
-            VERSION.fetch_add(1, SeqCst);
-            COUNT.store(0, SeqCst);
+            TABLE.version.fetch_add(1, SeqCst);
+            TABLE.count.store(0, SeqCst);
         }
         let bias = (*raw).dlpi_addr as u64;
         let headers = std::slice::from_raw_parts((*raw).dlpi_phdr, (*raw).dlpi_phnum as usize);
@@ -83,7 +79,7 @@ unsafe extern "C" fn visit(
                 bias.wrapping_add(h.p_vaddr as u64) as *const u8,
                 h.p_filesz as usize,
             );
-            if let Some(bytes) = build_id(notes) {
+            if let Some(bytes) = elf::build_id(notes) {
                 id = bytes;
                 break;
             }
@@ -114,20 +110,4 @@ unsafe extern "C" fn visit(
         );
         0
     }
-}
-
-fn build_id(mut notes: &[u8]) -> Option<&[u8]> {
-    while notes.len() >= 12 {
-        let word = |i| Some(u32::from_ne_bytes(notes[i..i + 4].try_into().ok()?) as usize);
-        let name = word(0)?;
-        let len = word(4)?;
-        let kind = word(8)?;
-        let start = 12usize.checked_add(name.checked_next_multiple_of(4)?)?;
-        let end = start.checked_add(len)?;
-        if kind == 3 && notes.get(12..12usize.checked_add(name)?)? == b"GNU\0" {
-            return notes.get(start..end);
-        }
-        notes = notes.get(end.checked_next_multiple_of(4)?..)?;
-    }
-    None
 }

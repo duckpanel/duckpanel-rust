@@ -2,14 +2,12 @@ use crate::native;
 use serde_json::{Value, json};
 
 pub(crate) fn build(addresses: &[u64]) -> (Vec<Value>, Vec<Value>) {
-    // A Linux refresh can reassign slot indexes between find and module.
-    #[cfg(target_os = "linux")]
+    // Slot reuse or a refresh can reassign slot indexes between find and module.
     let version = native::generation();
     let result = build_with(addresses, |addr| {
         let slot = native::find(addr)?;
         Some((slot, native::module(slot)?))
     });
-    #[cfg(target_os = "linux")]
     if version % 2 != 0 || version != native::generation() {
         return Default::default();
     }
