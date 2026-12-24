@@ -15,7 +15,24 @@ pub struct Duckpanel {
     screen_changed: AtomicBool,
 }
 
+/// A timed HTTP call. Dropping it without calling [`HttpCall::end`] skips it.
+pub struct HttpCall(duckpanel::CallTimer);
+
+impl HttpCall {
+    /// Finish timing with the response status, or `None` if no response arrived.
+    pub fn end(self, status: Option<u16>) {
+        self.0.end(status);
+    }
+}
+
 impl Duckpanel {
+    /// Bevy has no HTTP client of its own. Start timing before calling any client,
+    /// then pass the status to [`HttpCall::end`]. By default, only the URL's host,
+    /// non-default port and path are recorded, with IDs replaced by `*`.
+    pub fn request(&self, method: &str, url: &str) -> HttpCall {
+        HttpCall(self.client.start_call(method, url))
+    }
+
     /// Set the current screen and measure its load through the next frame.
     pub fn screen(&self, name: &str) {
         self.client.screen(name);

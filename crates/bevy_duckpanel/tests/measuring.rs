@@ -323,3 +323,45 @@ fn screen_switches() {
         });
     }
 }
+
+#[test]
+fn network_calls() {
+    fn assert_send<T: Send>() {}
+    assert_send::<bevy_duckpanel::HttpCall>();
+
+    for (status, ms, bucket) in [(Some(200), 35, 2usize), (None, 20, 1)] {
+        exercise(Options::default(), |app, clock, dir| {
+            let dp = app.world().resource::<Duckpanel>();
+            let call = dp.request("get", "https://api.example.com/users/42?x=1");
+            clock.fetch_add(ms, Relaxed);
+            std::thread::spawn(move || call.end(status)).join().unwrap();
+            finish(app, clock);
+            let stats = events(dir, "$network_stats");
+            assert_eq!(stats.len(), 1);
+            assert_eq!(stats[0]["$endpoint"], "api.example.com/users/*");
+            assert_eq!(stats[0]["$method"], "GET");
+            assert_eq!(stats[0]["$buckets"][bucket], 1);
+            assert_eq!(stats[0]["$failed"], u64::from(status.is_none()));
+        });
+    }
+}
+
+#[test]
+fn network_dropped_or_disabled() {
+    for enabled in [true, false] {
+        let mut options = Options::default();
+        options.performance.network = enabled;
+        exercise(options, |app, clock, dir| {
+            let dp = app.world().resource::<Duckpanel>();
+            let call = dp.request("get", "https://api.example.com/users/42?x=1");
+            clock.fetch_add(35, Relaxed);
+            if enabled {
+                drop(call);
+            } else {
+                call.end(Some(200));
+            }
+            finish(app, clock);
+            assert!(events(dir, "$network_stats").is_empty());
+        });
+    }
+}
