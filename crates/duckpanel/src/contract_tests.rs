@@ -7,6 +7,9 @@ use serde_json::{Map, Value, json};
 use std::{fs, process::Command};
 
 fn fixture(name: &str) -> String {
+    if let Ok(root) = std::env::var("DUCKPANEL_CONTRACT") {
+        return format!("{root}/fixtures/{name}");
+    }
     let tag = include_str!("../../../CONTRACT_VERSION").trim();
     format!("../../.cache/sdk-contract-{tag}/fixtures/{name}")
 }
@@ -18,7 +21,10 @@ fn requests() {
         let path = file.unwrap().path();
         if path.extension().is_some_and(|s| s == "json") {
             let mut expected: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-            expected.as_object_mut().unwrap().remove("_url");
+            expected
+                .as_object_mut()
+                .unwrap()
+                .retain(|key, _| !key.starts_with('_'));
             expected["sdk"]["name"] = json!("rust");
             expected["sdk"]["version"] = json!(env!("CARGO_PKG_VERSION"));
             let events: Vec<Event> = serde_json::from_value(expected["events"].clone()).unwrap();
