@@ -194,6 +194,8 @@ struct State {
     queue: Queue,
     deadline: Option<Instant>,
     snapshot_deadline: Option<Instant>,
+    #[cfg(test)]
+    worker_held: bool,
     stopped: bool,
     save_failed: bool,
 }
@@ -284,6 +286,15 @@ pub fn init(key: &str, options: Options) -> Option<Client> {
     Some(client)
 }
 impl Client {
+    #[cfg(test)]
+    fn hold_worker(&self, on: bool) {
+        let shared = self.shared();
+        shared.state.lock().unwrap().worker_held = on;
+        if !on {
+            shared.changed.notify_all();
+        }
+    }
+
     fn shared(&self) -> &Shared {
         &self.0.0
     }
@@ -359,6 +370,8 @@ impl Client {
                 queue,
                 deadline,
                 snapshot_deadline: None,
+                #[cfg(test)]
+                worker_held: false,
                 stopped: false,
                 save_failed: store.as_ref().is_some_and(Store::journal_disabled),
             }),
@@ -1104,6 +1117,11 @@ impl Shared {
     fn run(&self, transport: Transport) {
         let mut state = self.state.lock().unwrap();
         while !state.stopped {
+            #[cfg(test)]
+            if state.worker_held {
+                state = self.changed.wait(state).unwrap();
+                continue;
+            }
             self.arm_summary(&mut state);
             let now = Instant::now();
             if state.summary_deadline.is_some_and(|t| t <= now) {

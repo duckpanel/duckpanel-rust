@@ -21,6 +21,7 @@ fn client() -> (Client, PathBuf) {
 #[test]
 fn snapshot_burst() {
     let (c, dir) = client();
+    c.hold_worker(true);
     let writes = &c.shared().store.as_ref().unwrap().2;
     writes.snapshots.lock().unwrap().clear();
     for _ in 0..2000 {
@@ -40,6 +41,7 @@ fn snapshot_burst() {
             .collect::<Vec<_>>(),
         [500, 1000, 1500, 2000]
     );
+    c.hold_worker(false);
     drop(c);
     fs::remove_dir_all(dir).unwrap();
 }
