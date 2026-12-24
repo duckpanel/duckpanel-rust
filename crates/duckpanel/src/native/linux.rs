@@ -1,0 +1,133 @@
+use super::*;
+use std::ffi::{OsStr, c_void};
+
+// Seqlock over atomic ranges. A signal interrupting publication drops the
+// lookup instead of spinning on a writer that may be the interrupted thread.
+pub(super) static VERSION: AtomicUsize = AtomicUsize::new(0);
+
+struct Scan {
+    counters: Option<(u64, u64)>,
+    started: bool,
+}
+
+pub(super) fn refresh() {
+    static LAST: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    let Ok(mut last) = LAST.try_lock() else {
+        return;
+    };
+    let mut scan = Scan {
+        counters: *last,
+        started: false,
+    };
+    // SAFETY: iteration is synchronous and passes our exclusive scan pointer back.
+    unsafe {
+        libc::dl_iterate_phdr(Some(visit), (&mut scan as *mut Scan).cast());
+    }
+    if scan.started {
+        *last = scan.counters;
+        VERSION.fetch_add(1, SeqCst);
+    }
+}
+
+// ELF addresses are 32 or 64 bits depending on the target.
+#[allow(clippy::unnecessary_cast)]
+unsafe extern "C" fn visit(
+    raw: *mut libc::dl_phdr_info,
+    size: usize,
+    data: *mut c_void,
+) -> libc::c_int {
+    // SAFETY: the loader supplies the original fields and mapped program
+    // headers during iteration. Read optional fields only when present.
+    unsafe {
+        let scan = &mut *data.cast::<Scan>();
+        let first = !scan.started;
+        if first {
+            #[cfg(not(target_env = "uclibc"))]
+            if size >= std::mem::offset_of!(libc::dl_phdr_info, dlpi_subs) + 8 {
+                let current = ((*raw).dlpi_adds, (*raw).dlpi_subs);
+                if scan.counters == Some(current) {
+                    return 1;
+                }
+                scan.counters = Some(current);
+            }
+            scan.started = true;
+            VERSION.fetch_add(1, SeqCst);
+            COUNT.store(0, SeqCst);
+        }
+        let bias = (*raw).dlpi_addr as u64;
+        let headers = std::slice::from_raw_parts((*raw).dlpi_phdr, (*raw).dlpi_phnum as usize);
+        let mut low = u64::MAX;
+        let mut high = 0;
+        for h in headers.iter().filter(|h| h.p_type == libc::PT_LOAD) {
+            low = low.min(h.p_vaddr as u64);
+            high = high.max((h.p_vaddr as u64).saturating_add(h.p_memsz as u64));
+        }
+        if low >= high {
+            return 0;
+        }
+        let mut id: &[u8] = &[];
+        for h in headers.iter().filter(|h| h.p_type == libc::PT_NOTE) {
+            let Some(end) = h.p_vaddr.checked_add(h.p_filesz) else {
+                continue;
+            };
+            // Only inspect notes contained in a readable, mapped segment.
+            if !headers.iter().any(|l| {
+                l.p_type == libc::PT_LOAD
+                    && l.p_flags & libc::PF_R != 0
+                    && l.p_vaddr <= h.p_vaddr
+                    && end <= l.p_vaddr.saturating_add(l.p_memsz)
+            }) {
+                continue;
+            }
+            let notes = std::slice::from_raw_parts(
+                bias.wrapping_add(h.p_vaddr as u64) as *const u8,
+                h.p_filesz as usize,
+            );
+            if let Some(bytes) = build_id(notes) {
+                id = bytes;
+                break;
+            }
+        }
+        let name = if (*raw).dlpi_name.is_null() {
+            &[][..]
+        } else {
+            CStr::from_ptr((*raw).dlpi_name).to_bytes()
+        };
+        let main = first && name.is_empty();
+        let path = if main {
+            EXE.get().map(|p| p.as_path()).unwrap_or(Path::new(""))
+        } else {
+            Path::new(OsStr::from_bytes(name))
+        };
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x86_64"
+        };
+        append(
+            bias.wrapping_add(low),
+            bias.wrapping_add(high),
+            path,
+            id,
+            arch,
+            main,
+        );
+        0
+    }
+}
+
+fn build_id(mut notes: &[u8]) -> Option<&[u8]> {
+    while notes.len() >= 12 {
+        let word = |i| Some(u32::from_ne_bytes(notes[i..i + 4].try_into().ok()?) as usize);
+        let name = word(0)?;
+        let len = word(4)?;
+        let kind = word(8)?;
+        let start = 12usize.checked_add(name.checked_next_multiple_of(4)?)?;
+        let end = start.checked_add(len)?;
+        if kind == 3 && notes.get(12..12usize.checked_add(name)?)? == b"GNU\0" {
+            return notes.get(start..end);
+        }
+        notes = notes.get(end.checked_next_multiple_of(4)?..)?;
+    }
+    None
+}

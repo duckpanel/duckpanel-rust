@@ -1,3 +1,10 @@
+#![deny(unsafe_code)]
+#[cfg(unix)]
+#[allow(unsafe_code, dead_code)]
+mod native;
+#[cfg(unix)]
+#[allow(dead_code)]
+mod stack;
 pub const SDK_NAME: &str = "rust";
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -104,3 +111,6 @@ pub fn resolve_endpoint(value: Option<&serde_json::Value>) -> Result<&str, &'sta
 }
 mod pixels;
 pub use pixels::{Rect, Regions, encode_screenshot};
+
+#[cfg(all(test, target_os = "macos"))]
+mod native_tests;

@@ -933,6 +933,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "jpeg-encoder",
+ "libc",
  "serde",
  "serde_json",
  "ureq",

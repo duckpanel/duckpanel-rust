@@ -22,3 +22,6 @@ serde_json = { version = "1", features = ["raw_value"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 uuid = { version = "1", features = ["v4"] }
 url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
