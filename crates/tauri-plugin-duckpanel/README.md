@@ -142,6 +142,32 @@ Separately, `capture_errors: true` enables the Rust panic hook. It makes a
 best-effort write of fatal reports to the journal for delivery on the next
 launch. See [panic capture limitations](../../README.md#panic-capture).
 
+Since 0.1.0, reports forwarded by `captureErrors()` have changed to
+`$handled: false` for uncaught errors and unhandled rejections.
+Manual `captureError()` calls still set `$handled: true`.
+
+### Device logs
+
+Create a `duckpanel::LogWriter::new()` before building the app. Set
+`attach_logs: true` and `Options::log_writer` to `Some(writer.clone())`.
+Give another clone to your Rust logger. For example, in a `log::Log`
+implementation, use `std::io::Write` and call
+`writeln!(writer.clone(), "{}", record.args())` for each record you want
+to include. This example is not compiled here.
+
+The SDK sends [logs](../../README.md#logs) without redaction. The plugin
+does not capture the webview console. Use the web SDK for console output.
+
+With `attach_logs` on, the panic hook writes your app's recent log text to disk
+beside the saved report for upload at the next launch. The SDK deletes the log
+after upload, after 24 hours, on opt-out or reset, or if logs are off at the
+next start. Panic reports never include screenshots.
+
+### Screenshots
+
+Tauri has no cross-platform way to capture the webview. Setting
+`attach_screenshot: true` only logs a warning.
+
 ## Focus and quit
 
 On `WindowEvent::Focused(false)` the plugin saves and wakes the worker in

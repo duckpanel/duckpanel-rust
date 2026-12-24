@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Opt into error attachments with `attach_logs`, `attach_screenshot` and `attach_on`. Review them with `before_attachment`. Uploads require server approval. Panic logs are saved to disk for the next launch.
+- Mask and encode screenshots supplied by integrations as JPEG. Exclude screens with `no_screenshot_on`.
+- Added `jpeg-encoder` pinned to `=0.6.1` under `(MIT OR Apache-2.0) AND IJG`.
 - Bevy and Tauri measure starts, screen loads, hangs and HTTP calls. Bevy also summarises frame times per screen.
 - The core records frames without locks. Plugins share internal recorders for starts, screen loads, hangs and requests.
 - Set `hang_threshold` to adjust hang detection and `network_name` to rename or omit endpoints.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- With `capture_errors`, report system errors at severity `Warning` or `Error` and preserve the game's error handler.
+- Supply screenshots from your game, block capture with `DuckpanelNoCapture` and attach logs with `LogWriter`.
 - Measure cold and warm starts, update hangs and frame times per screen.
 - Measure screen loads with `Duckpanel::screen` or follow a resource with `duckpanel_screen`.
 - Time HTTP calls with `Duckpanel::request`.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Attach device logs from your Rust logger, including panic logs saved for the next launch.
+- Changed `captureErrors()` from `$handled: true` in 0.1.0 to `$handled: false` for uncaught webview errors and unhandled rejections. Manual `captureError()` stays handled.
 - Measure cold start and Rust main-thread hangs. Time Rust HTTP calls with `request`.
 - Added `time`, `timeEnd`, `screen`, `route` and `routeName` to the JavaScript wrapper. Both `screen` and `route` measure screen loads.
 - The `duckpanel:default` permission set includes the new commands.

@@ -160,6 +160,50 @@ Capture is best effort. The hook skips the report if the journal lock is busy.
 If the client state lock is busy, the report may lack the event trail and
 automatic properties.
 
+## Error attachments
+
+Device attachments are off by default. In `Options`, enable `attach_logs`,
+`attach_screenshot` or both. The default `attach_on`, `AttachOn::Unhandled`,
+covers unhandled or fatal reports. Use `AttachOn::All` to include handled errors.
+
+The SDK holds up to 10 attachments totalling at most 5 MiB in memory.
+It uploads one only if your project's server settings accept that kind and
+the server requests it by name in its response. Opt-out and reset clear them.
+
+Use `before_attachment` to review each candidate. Return `true` to keep it or
+`false` to drop it. Check `info.kind` and the report's own `info.screen_name`,
+`info.error_type`, `info.handled` and `info.fatal`. You can edit `info.lines` for logs.
+
+### Logs
+
+A log attachment contains your app's own output, whatever you write to
+`LogWriter`. **The SDK sends it without redaction.** The server scrubs secrets
+on upload. Create a writer with `LogWriter::new()` and set `Options::log_writer`
+to `Some(writer.clone())`, or get one from `client.log_writer()` after startup.
+
+The writer records nothing before the client exists, while opted out or with
+`attach_logs` off. It keeps the last 500 lines, up to 2 KiB per line and
+256 KiB total. The SDK compresses the log with gzip.
+
+With `attach_logs` on, the panic hook writes your app's recent log text to disk
+beside the saved report for upload at the next launch. The SDK deletes the log
+after upload, after 24 hours, on opt-out or reset, or if logs are off at the
+next start. Panic reports never include screenshots.
+
+### Screenshots
+
+The core never takes a picture. An integration supplies the image, as in the
+[Bevy example](crates/bevy_duckpanel/README.md#screenshots). Leave `mask` on
+(the default) to black out supplied regions. Set `no_screenshot_on` to screen
+names or patterns. Matching covers the whole name, respects case and treats
+`*` as a wildcard. A non-empty list also blocks screenshots on unknown screens.
+
+The SDK limits JPEGs to 1,280 pixels on the longest side and 300 KiB.
+If the first JPEG is too large, it retries once at lower quality, then drops
+the image if it still exceeds the limit.
+
+JPEG encoding is based in part on the work of the Independent JPEG Group.
+
 ## Server
 
 Use the same `duckpanel` crate as in the [quick start](#quick-start). Create one `duckpanel::ServerClient` at startup and share cheap clones across handlers. In an Axum app, put the client in router state and pass it with the authenticated user's ID to a helper like `checkout`. The example simulates one request using `DUCKPANEL_KEY`.
@@ -233,7 +277,9 @@ Focus loss starts a background save and flush. On quit, the plugin waits up to t
 
 ## Conformance
 
-The Rust SDK meets Duckpanel contract 1.3.
+The Rust SDK meets Duckpanel contract 1.3. The core adapter declares `logs`
+and runs the log scenarios through the real panic hook. Screenshot scenarios
+are skipped because the core takes no pictures.
 
 - [Device report](docs/conformance/contract-1.3.txt) — 60 PASS, 17 SKIP, 0 FAIL. The headless core lacks device metadata (C-PLAT-1) and access to the app version (C-PLAT-5). Shell callbacks need native tests (C-PLAT-8), and native apps have no page lifecycle (C-PLAT-9). The core does not declare capabilities for native frames (C-NAT-4), app start (C-PERF-1), frames (C-PERF-3), network (C-PERF-4), hangs (C-HANG-1), exit reasons (C-HANG-2) or screenshots (C-ATT-1 through C-ATT-7).
 - [Server report](docs/conformance/contract-1.3-server.txt) — 46 PASS, 1 SKIP, 0 FAIL. The suite automatically skips C-SRV-8 because Rust lacks `per_request`. The server adapter's hello declares `"capabilities":["server","context","instances","exceptions","await_flush","gzip"],"skips":{}`.
