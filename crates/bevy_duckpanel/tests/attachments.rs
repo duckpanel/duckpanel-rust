@@ -251,3 +251,32 @@ fn marker() {
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0]["$attachments"][0]["kind"], "log");
 }
+
+#[test]
+fn second_app_keeps_its_own_handler() {
+    static SECOND: AtomicUsize = AtomicUsize::new(0);
+    fn second_handler(_: BevyError, _: ErrorContext) {
+        SECOND.fetch_add(1, Relaxed);
+    }
+
+    let mut unchanged = false;
+    let reports = run(true, false, |first| {
+        let plugin = first.get_added_plugins::<DuckpanelPlugin>()[0];
+        let mut second = App::new();
+        second
+            .add_plugins(DuckpanelPlugin {
+                key: plugin.key.clone(),
+                options: plugin.options.clone(),
+            })
+            .insert_resource(FallbackErrorHandler(second_handler))
+            .add_systems(Update, fail);
+        second.update();
+        unchanged = std::ptr::fn_addr_eq(
+            second.world().fallback_error_handler(),
+            second_handler as bevy_ecs::error::ErrorHandler,
+        );
+    });
+    assert!(unchanged);
+    assert_eq!(SECOND.load(Relaxed), 1);
+    assert!(reports.is_empty());
+}

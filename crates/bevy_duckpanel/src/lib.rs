@@ -26,8 +26,10 @@ static PREVIOUS: OnceLock<ErrorHandler> = OnceLock::new();
 
 fn install_handler(world: &mut World) {
     let previous = world.fallback_error_handler();
-    PREVIOUS.get_or_init(|| previous);
-    world.insert_resource(FallbackErrorHandler(report));
+    // The wrapper has no world access, so it can only chain one handler.
+    if std::ptr::fn_addr_eq(previous, *PREVIOUS.get_or_init(|| previous)) {
+        world.insert_resource(FallbackErrorHandler(report));
+    }
 }
 
 fn report(mut error: BevyError, context: ErrorContext) {
@@ -47,10 +49,9 @@ fn report(mut error: BevyError, context: ErrorContext) {
             }
         }));
     }
-    PREVIOUS
-        .get()
-        .copied()
-        .unwrap_or(bevy_ecs::error::match_severity)(error, context);
+    if let Some(previous) = PREVIOUS.get() {
+        previous(error, context);
+    }
 }
 
 fn check_capture(dp: Res<Duckpanel>, markers: Query<(), With<DuckpanelNoCapture>>) {
