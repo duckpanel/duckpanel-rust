@@ -2,6 +2,7 @@ use bevy_app::{App, AppExit, First, Last, Plugin};
 use bevy_ecs::prelude::*;
 use bevy_window::{AppLifecycle, WindowFocused};
 use duckpanel::{Client, Options, PerformanceKind};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 pub struct DuckpanelPlugin {
     pub key: String,
@@ -9,12 +10,51 @@ pub struct DuckpanelPlugin {
 }
 
 #[derive(Resource)]
-pub struct Duckpanel(Client);
+pub struct Duckpanel {
+    client: Client,
+    screen_changed: AtomicBool,
+}
+
+impl Duckpanel {
+    /// Set the current screen and measure its load through the next frame.
+    pub fn screen(&self, name: &str) {
+        self.client.screen(name);
+        if !name.is_empty() && self.measures(PerformanceKind::ScreenLoad) {
+            self.screen_changed.store(true, Relaxed);
+        }
+    }
+}
+
+pub trait DuckpanelAppExt {
+    /// Set the screen when a resource (such as a Bevy state) is added or changed.
+    fn duckpanel_screen<R: Resource>(
+        &mut self,
+        name: impl Fn(&R) -> String + Send + Sync + 'static,
+    ) -> &mut Self;
+}
+
+impl DuckpanelAppExt for App {
+    fn duckpanel_screen<R: Resource>(
+        &mut self,
+        name: impl Fn(&R) -> String + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.add_systems(
+            Last,
+            move |dp: Option<Res<Duckpanel>>, resource: Option<Res<R>>| {
+                if let (Some(dp), Some(r)) = (dp, resource)
+                    && r.is_changed()
+                {
+                    dp.screen(&name(&r));
+                }
+            },
+        )
+    }
+}
 
 impl std::ops::Deref for Duckpanel {
     type Target = Client;
     fn deref(&self) -> &Client {
-        &self.0
+        &self.client
     }
 }
 
@@ -27,7 +67,10 @@ impl Plugin for DuckpanelPlugin {
         };
         client.watch_frames();
         app.init_resource::<Frame>()
-            .insert_resource(Duckpanel(client))
+            .insert_resource(Duckpanel {
+                client,
+                screen_changed: AtomicBool::new(false),
+            })
             .add_message::<WindowFocused>()
             .add_message::<AppLifecycle>()
             .add_systems(First, start_frame)
@@ -37,6 +80,8 @@ impl Plugin for DuckpanelPlugin {
 
 #[derive(Resource, Default)]
 struct Frame {
+    updates: u8,
+    resumed: Option<f64>,
     start: f64,
     last: Option<f64>,
     unfocused: bool,
@@ -44,8 +89,20 @@ struct Frame {
 }
 
 impl Frame {
-    fn start(&mut self, client: &Client) {
-        self.start = client.monotonic_ms();
+    fn start(&mut self, dp: &Duckpanel) {
+        self.start = dp.monotonic_ms();
+        self.updates = self.updates.saturating_add(1);
+        if self.updates == 2 {
+            dp.record_app_start(self.start, false);
+        }
+        if let Some(resumed) = self.resumed.take() {
+            dp.record_app_start(self.start - resumed, true);
+        }
+        if dp.screen_changed.swap(false, Relaxed)
+            && let Some(last) = self.last
+        {
+            dp.record_screen_load(self.start - last);
+        }
     }
 
     fn end(&mut self, client: &Client) {
@@ -88,9 +145,16 @@ fn end_frame(
         match event {
             AppLifecycle::WillSuspend | AppLifecycle::Suspended => {
                 frame.suspended = true;
+                frame.resumed = None;
                 background = true;
             }
-            AppLifecycle::WillResume | AppLifecycle::Running => frame.suspended = false,
+            AppLifecycle::WillResume => {
+                frame.suspended = false;
+                if dp.measures(PerformanceKind::AppStart) {
+                    frame.resumed = Some(frame.start);
+                }
+            }
+            AppLifecycle::Running => frame.suspended = false,
             _ => {}
         }
     }
@@ -143,12 +207,24 @@ mod tests {
         };
         let mut bare = App::new();
         let mut app = App::new();
-        app.add_plugins(plugin);
+        #[derive(Resource)]
+        struct Level;
+        app.add_plugins(plugin)
+            .insert_resource(Level)
+            .duckpanel_screen::<Level>(|_| "Game".into());
+        let mut baseline = 0;
         for (name, a) in [("bare", &mut bare), ("plugin", &mut app)] {
+            a.update();
             a.update();
             COUNT.set(0);
             a.update();
-            println!("{name}: {} allocations per update", COUNT.get());
+            let count = COUNT.get();
+            println!("{name}: {count} allocations per update");
+            if name == "bare" {
+                baseline = count;
+            } else {
+                assert!(count <= baseline);
+            }
         }
         let client = app.world().resource::<Duckpanel>();
         let mut state = Frame::default();
@@ -156,6 +232,7 @@ mod tests {
             state.start(client);
             state.end(client);
         };
+        step();
         step();
         let timer = Instant::now();
         COUNT.set(0);

@@ -67,7 +67,7 @@ fn exercise(signal: impl Message, exit: bool) {
             .unwrap();
         let saved: serde_json::Value =
             serde_json::from_slice(&fs::read(snapshot).unwrap()).unwrap();
-        assert_eq!(saved["outbox"][0]["count"], 1);
+        assert_eq!(saved["outbox"][0]["count"], 2);
         thread::sleep(Duration::from_millis(120));
         tx.send(batch).unwrap();
         socket
@@ -86,6 +86,7 @@ fn exercise(signal: impl Message, exit: bool) {
     };
     assert_eq!(batch["sdk"]["name"], "bevy");
     assert_eq!(batch["events"][0]["event"], "started");
+    assert_eq!(batch["events"][1]["event"], "$app_start");
     drop(app);
     fs::remove_dir_all(dir).unwrap();
 }

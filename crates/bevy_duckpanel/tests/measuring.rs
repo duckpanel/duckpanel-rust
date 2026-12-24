@@ -1,5 +1,5 @@
 use bevy_app::{App, Update};
-use bevy_duckpanel::{Duckpanel, DuckpanelPlugin};
+use bevy_duckpanel::{Duckpanel, DuckpanelAppExt, DuckpanelPlugin};
 use bevy_ecs::prelude::*;
 use bevy_window::{AppLifecycle, WindowFocused};
 use duckpanel::Options;
@@ -191,6 +191,135 @@ fn switches() {
                 events(dir, "$hang").len(),
                 usize::from(mode == "frames off")
             );
+        });
+    }
+}
+
+#[test]
+fn cold_start() {
+    for (enabled, ms) in [(true, 812), (true, 60001), (false, 812)] {
+        let mut options = Options::default();
+        options.performance.app_start = enabled;
+        exercise(options, |app, clock, dir| {
+            update(app, ms);
+            for _ in 1..10 {
+                update(app, 16);
+            }
+            finish(app, clock);
+            let starts = events(dir, "$app_start");
+            if enabled && ms == 812 {
+                assert_eq!(starts.len(), 1);
+                assert_eq!(starts[0]["$start_kind"], "cold");
+                assert_eq!(starts[0]["$duration_ms"], 812);
+            } else {
+                assert!(starts.is_empty());
+            }
+        });
+    }
+}
+
+#[test]
+fn warm_start() {
+    exercise(Options::default(), |app, clock, dir| {
+        update(app, 16);
+        update(app, 16);
+        app.world_mut().write_message(AppLifecycle::Suspended);
+        update(app, 1000);
+        app.world_mut().write_message(AppLifecycle::WillResume);
+        update(app, 300);
+        update(app, 16);
+        update(app, 16);
+        finish(app, clock);
+        let starts = events(dir, "$app_start");
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[1]["$start_kind"], "warm");
+        assert_eq!(starts[1]["$duration_ms"], 300);
+    });
+}
+
+#[test]
+fn manual_screen() {
+    exercise(Options::default(), |app, clock, dir| {
+        app.add_systems(Update, |dp: Res<Duckpanel>, mut once: Local<bool>| {
+            if !*once {
+                dp.screen("Shop");
+                *once = true;
+            }
+        });
+        update(app, 47);
+        update(app, 16);
+        duckpanel::Client::screen(app.world().resource::<Duckpanel>(), "Core");
+        update(app, 16);
+        finish(app, clock);
+        let loads = events(dir, "$screen_load");
+        assert_eq!(loads.len(), 1);
+        assert_eq!(loads[0]["$screen_name"], "Shop");
+        assert_eq!(loads[0]["$duration_ms"], 47);
+    });
+}
+
+#[derive(Resource)]
+struct Level(u32);
+
+#[test]
+fn state_screens() {
+    exercise(Options::default(), |app, clock, dir| {
+        app.duckpanel_screen::<Level>(|l| format!("level-{}", l.0));
+        update(app, 16);
+        app.insert_resource(Level(1));
+        update(app, 16);
+        app.world()
+            .resource::<Duckpanel>()
+            .capture_error(&std::io::Error::other("test"), Default::default());
+        update(app, 16);
+        app.world_mut().resource_mut::<Level>().0 = 2;
+        update(app, 240);
+        update(app, 16);
+        update(app, 16);
+        app.world_mut().write_message(WindowFocused {
+            window: Entity::PLACEHOLDER,
+            focused: false,
+        });
+        app.world_mut().resource_mut::<Level>().0 = 3;
+        update(app, 16);
+        update(app, 16);
+        finish(app, clock);
+        let errors = events(dir, "$error");
+        assert!(
+            errors[0]["$trail"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["kind"] == "screen" && c["message"] == "level-1")
+        );
+        assert!(
+            events(dir, "$frame_stats")
+                .iter()
+                .any(|p| p["$scene"] == "level-1")
+        );
+        let loads = events(dir, "$screen_load");
+        assert_eq!(loads.len(), 2);
+        assert_eq!(loads[0]["$screen_name"], "level-1");
+        assert_eq!(loads[1]["$screen_name"], "level-2");
+        assert_eq!(loads[1]["$duration_ms"], 240);
+    });
+}
+
+#[test]
+fn screen_switches() {
+    for enabled in [false, true] {
+        let mut options = Options::default();
+        options.performance.screen_load = enabled;
+        if enabled {
+            options.performance_sample_rate = 0.;
+        }
+        exercise(options, |app, clock, dir| {
+            app.insert_resource(Level(1))
+                .duckpanel_screen::<Level>(|l| format!("level-{}", l.0));
+            update(app, 16);
+            update(app, 16);
+            finish(app, clock);
+            assert!(events(dir, "$screen_load").is_empty());
         });
     }
 }
