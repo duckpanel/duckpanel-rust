@@ -28,7 +28,8 @@ mod ttl;
 mod validation;
 mod wire;
 pub use client::{
-    Client, MonotonicClock, Options, PerformanceOptions, Properties, StackFrame, current, init,
+    AttachOn, AttachmentInfo, AttachmentKind, BeforeAttachment, Client, LogWriter, MonotonicClock,
+    Options, PerformanceOptions, Properties, StackFrame, current, init,
 };
 
 mod auto;

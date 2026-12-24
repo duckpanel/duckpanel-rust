@@ -51,7 +51,7 @@ impl Limiter {
 pub(super) fn size(v: &impl serde::Serialize) -> usize {
     serde_json::to_vec(v).map_or(usize::MAX, |b| b.len())
 }
-fn cut(s: &mut String, mut limit: usize) {
+pub(super) fn cut(s: &mut String, mut limit: usize) {
     if s.len() > limit {
         while !s.is_char_boundary(limit) {
             limit -= 1;
@@ -192,6 +192,7 @@ impl Client {
             },
             Vec::new(),
             context,
+            true,
         );
     }
 
@@ -203,7 +204,19 @@ impl Client {
         frames: Vec<StackFrame>,
         context: Properties,
     ) {
-        self.report_error(name, || message.to_owned(), frames, context);
+        self.report_error(name, || message.to_owned(), frames, context, true);
+    }
+
+    /// Report an unhandled, non-fatal exception from an integration.
+    #[doc(hidden)]
+    pub fn capture_unhandled_with(
+        &self,
+        name: &str,
+        message: &str,
+        frames: Vec<StackFrame>,
+        context: Properties,
+    ) {
+        self.report_error(name, || message.to_owned(), frames, context, false);
     }
 
     // Delay user formatting until inside the recursion and unwind guards.
@@ -213,6 +226,7 @@ impl Client {
         format_message: impl FnOnce() -> String,
         frames: Vec<StackFrame>,
         context: Properties,
+        handled: bool,
     ) {
         let shared = self.shared();
         let opts = &shared.options;
@@ -236,7 +250,7 @@ impl Client {
             frames,
             context,
             (trail, screen),
-            (true, false),
+            (handled, false),
         ) else {
             return;
         };
@@ -248,11 +262,21 @@ impl Client {
         let Some(repeats) = shared.journal.lock().unwrap().limiter.admit(key, time) else {
             return;
         };
+        p.insert("$repeats".into(), json!(repeats));
+        p.insert("$handled".into(), handled.into());
+        p.insert("$fatal".into(), false.into());
+        let mut state = state;
+        let mut log = None;
+        if let Some(info) = shared.log_info(&p) {
+            drop(state);
+            log = shared.compress_log(info);
+            state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.opted_out || state.trail_epoch != epoch {
+                return;
+            }
+        }
         self.update(state, super::Snapshot::Coalesce, |s| {
             s.session.touch(time);
-            p.insert("$repeats".into(), json!(repeats));
-            p.insert("$handled".into(), true.into());
-            p.insert("$fatal".into(), false.into());
             let mut base = shared.auto.clone();
             base.insert("$session_id".into(), s.session.id.clone().into());
             base.extend(p);
@@ -266,6 +290,9 @@ impl Client {
             if merged.len() <= 255 && size(&merged) <= MAX {
                 p = merged;
             }
+            if let Some(bytes) = log {
+                shared.hold_log(&mut p, bytes);
+            }
             self.queue_event(s, "$error", p, Properties::new(), None, time)
         });
     }
@@ -276,12 +303,15 @@ impl Client {
 mod tests;
 
 pub(super) fn network_name(callback: impl FnOnce() -> Option<String>) -> Option<String> {
+    guarded(callback).flatten()
+}
+pub(super) fn guarded<T>(callback: impl FnOnce() -> T) -> Option<T> {
     CAPTURING
         .try_with(|flag| {
             let previous = flag.replace(true);
             let result = catch_unwind(AssertUnwindSafe(callback));
             flag.set(previous);
-            result.ok().flatten()
+            result.ok()
         })
         .ok()
         .flatten()

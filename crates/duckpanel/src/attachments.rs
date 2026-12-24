@@ -1,0 +1,221 @@
+use super::*;
+use serde_json::json;
+use std::{
+    io::{self, Write},
+    sync::OnceLock,
+};
+
+const MAX_LINES: usize = 500;
+const LINE_BYTES: usize = 2048;
+const MAX_HELD: usize = 10;
+
+/// Exception reports eligible for attachments.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum AttachOn {
+    /// Unhandled or fatal exceptions.
+    #[default]
+    Unhandled,
+    /// Include handled exceptions.
+    All,
+}
+
+/// The content offered for review.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AttachmentKind {
+    /// A screen image.
+    Screenshot,
+    /// Recent application output.
+    Log,
+}
+
+/// Attachment and report details passed to the review callback.
+pub struct AttachmentInfo {
+    /// Content being considered.
+    pub kind: AttachmentKind,
+    /// Screen recorded on the report.
+    pub screen_name: Option<String>,
+    /// Final reported error type.
+    pub error_type: String,
+    /// Whether the application handled the error.
+    pub handled: bool,
+    /// Whether the error was fatal.
+    pub fatal: bool,
+    /// Editable log lines. Set to None to discard the log.
+    pub lines: Option<Vec<String>>,
+}
+/// Return true to retain the attachment.
+pub type BeforeAttachment = Arc<dyn Fn(&mut AttachmentInfo) -> bool + Send + Sync>;
+
+/// A cloneable application log sink. Each write ends a record.
+#[derive(Clone, Default)]
+pub struct LogWriter(Arc<OnceLock<Weak<Handle>>>);
+impl LogWriter {
+    /// Create an unbound writer. Writes are discarded until client initialization.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub(super) fn bind(&self, c: &Client) {
+        let _ = self.0.set(Arc::downgrade(&c.0));
+    }
+}
+impl Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(handle) = self.0.get().and_then(Weak::upgrade) {
+            Client(handle).record_bytes(buf);
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl Client {
+    /// A writer bound to this client. It discards output when logs are disabled.
+    pub fn log_writer(&self) -> LogWriter {
+        let writer = LogWriter::new();
+        writer.bind(self);
+        writer
+    }
+    /// Record application output, split at newlines.
+    #[doc(hidden)]
+    pub fn record_log(&self, text: &str) {
+        self.record_bytes(text.as_bytes());
+    }
+    fn record_bytes(&self, buf: &[u8]) {
+        let shared = self.shared();
+        if !shared.options.attach_logs || buf.is_empty() || shared.opted_out.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let lines: Vec<_> = buf
+            .split_inclusive(|b| *b == b'\n')
+            .rev()
+            .take(MAX_LINES)
+            .map(|part| {
+                let raw = match part.strip_suffix(b"\n") {
+                    Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+                    None => part,
+                };
+                // Include enough bytes to decode a scalar crossing the cut.
+                let mut line =
+                    String::from_utf8_lossy(raw.get(..LINE_BYTES + 3).unwrap_or(raw)).into_owned();
+                errors::cut(&mut line, LINE_BYTES);
+                line
+            })
+            .collect();
+        let mut ring = shared.logs.lock().unwrap_or_else(|e| e.into_inner());
+        if !shared.opted_out.load(Ordering::Acquire) {
+            let excess = (ring.len() + lines.len()).saturating_sub(MAX_LINES);
+            ring.drain(..excess);
+            ring.extend(lines.into_iter().rev());
+        }
+    }
+}
+
+pub(super) struct Held {
+    pub(super) bytes: Vec<u8>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) content_type: &'static str,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) captured: SystemTime,
+}
+
+fn cap(lines: &mut Vec<String>) {
+    lines.drain(..lines.len().saturating_sub(MAX_LINES));
+    let mut remaining = 262144 + 1;
+    let mut keep = 0;
+    for line in lines.iter_mut().rev() {
+        errors::cut(line, LINE_BYTES);
+        if line.len() + 1 > remaining {
+            break;
+        }
+        remaining -= line.len() + 1;
+        keep += 1;
+    }
+    lines.drain(..lines.len() - keep);
+}
+
+impl Shared {
+    pub(super) fn clear_attachments(&self) {
+        self.logs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    pub(super) fn log_info(&self, p: &Properties) -> Option<AttachmentInfo> {
+        if !self.options.attach_logs || p.get("$mechanism")? != "exception" {
+            return None;
+        }
+        let handled = p.get("$handled")?.as_bool()?;
+        let fatal = p.get("$fatal")?.as_bool()?;
+        if (handled && !fatal && self.options.attach_on != AttachOn::All)
+            || self.held.lock().ok()?.len() >= MAX_HELD
+        {
+            return None;
+        }
+        let mut lines: Vec<_> = self.logs.lock().ok()?.iter().cloned().collect();
+        cap(&mut lines);
+        if lines.is_empty() {
+            return None;
+        }
+        Some(AttachmentInfo {
+            kind: AttachmentKind::Log,
+            handled,
+            fatal,
+            screen_name: p
+                .get("$screen_name")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            error_type: p.get("$error_type")?.as_str()?.into(),
+            lines: Some(lines),
+        })
+    }
+    pub(super) fn compress_log(&self, mut info: AttachmentInfo) -> Option<Vec<u8>> {
+        if let Some(hook) = &self.options.before_attachment {
+            match errors::guarded(|| hook(&mut info)) {
+                Some(true) => (),
+                Some(false) => return None,
+                None => {
+                    errors::guarded(|| {
+                        (self.options.logger)("duckpanel: before_attachment failed")
+                    });
+                    return None;
+                }
+            }
+        }
+        let mut lines = info.lines?;
+        cap(&mut lines);
+        if lines.is_empty() {
+            return None;
+        }
+        crate::queue::gzip(lines.join("\n").as_bytes()).ok()
+    }
+    pub(super) fn hold_log(&self, p: &mut Properties, bytes: Vec<u8>) {
+        let Ok(mut held) = self.held.lock() else {
+            return;
+        };
+        if held.len() >= MAX_HELD
+            || held.values().map(|h| h.bytes.len()).sum::<usize>() + bytes.len() > 5 * 1024 * 1024
+        {
+            return;
+        }
+        let id = Uuid::new_v4().to_string();
+        let previous = p.insert(
+            "$attachments".into(),
+            json!([{"id":id,"kind":"log","bytes":bytes.len()}]),
+        );
+        if p.len() > 255 || errors::size(p) > errors::MAX {
+            p.remove("$attachments");
+            if let Some(value) = previous {
+                p.insert("$attachments".into(), value);
+            }
+            return;
+        }
+        held.insert(
+            id,
+            Held {
+                bytes,
+                content_type: "text/plain",
+                captured: SystemTime::now(),
+            },
+        );
+    }
+}

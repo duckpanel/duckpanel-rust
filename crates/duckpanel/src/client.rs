@@ -52,6 +52,20 @@ impl Default for PerformanceOptions {
 
 #[derive(Clone)]
 pub struct Options {
+    /// Allow screenshots on eligible reports.
+    pub attach_screenshot: bool,
+    /// Keep recent application log lines for eligible reports.
+    pub attach_logs: bool,
+    /// Which exception reports may carry attachments.
+    pub attach_on: AttachOn,
+    /// Screen patterns on which screenshots are disabled.
+    pub no_screenshot_on: Vec<String>,
+    /// Mask sensitive screenshot regions by default.
+    pub mask: bool,
+    /// Review or reject each attachment before capture.
+    pub before_attachment: Option<BeforeAttachment>,
+    /// Bind this writer to the first client created with it.
+    pub log_writer: Option<LogWriter>,
     #[doc(hidden)]
     pub sdk_name: Option<&'static str>,
     /// Set this to the server base URL.
@@ -93,6 +107,13 @@ impl Default for Options {
             hang_threshold: Duration::from_millis(500),
             performance_sample_rate: 1.0,
             monotonic_clock: None,
+            attach_screenshot: false,
+            attach_logs: false,
+            attach_on: AttachOn::default(),
+            no_screenshot_on: Vec::new(),
+            mask: true,
+            before_attachment: None,
+            log_writer: None,
             capture_errors: false,
             environment: None,
             network_name: None,
@@ -227,7 +248,13 @@ fn summary_deadline(start: u64, now: f64) -> Instant {
 }
 
 const NO_WINDOW: u64 = u64::MAX;
+#[path = "attachments.rs"]
+mod attachments;
+pub use attachments::{AttachOn, AttachmentInfo, AttachmentKind, BeforeAttachment, LogWriter};
+
 struct Shared {
+    logs: Mutex<std::collections::VecDeque<String>>,
+    held: Mutex<std::collections::HashMap<String, attachments::Held>>,
     window_start: AtomicU64,
     frame_counts: [AtomicU32; 16],
     opted_out: AtomicBool,
@@ -358,6 +385,8 @@ impl Client {
             Arc::new(move || start.elapsed().as_secs_f64() * 1000.0)
         });
         let shared = Arc::new(Shared {
+            logs: Default::default(),
+            held: Default::default(),
             opted_out: AtomicBool::new(opted_out),
             sampled: queue.sample < options.performance_sample_rate,
             clock,
@@ -406,7 +435,11 @@ impl Client {
             shared.state.lock().unwrap().stopped = true;
             (shared.options.logger)("duckpanel: unable to start delivery thread");
         }
-        Some(Self(Arc::new(Handle(shared))))
+        let client = Self(Arc::new(Handle(shared)));
+        if let Some(writer) = &client.shared().options.log_writer {
+            writer.bind(&client);
+        }
+        Some(client)
     }
     pub fn distinct_id(&self) -> String {
         self.shared()
@@ -675,6 +708,7 @@ impl Client {
                 s.trail.clear();
                 s.trail_epoch = s.trail_epoch.wrapping_add(1);
                 if out {
+                    shared.clear_attachments();
                     s.timers.clear();
                     s.queue.clear_work();
                     s.deadline = None;
@@ -688,6 +722,7 @@ impl Client {
             self.shared().state.lock().unwrap(),
             Snapshot::Immediate,
             |s| {
+                self.shared().clear_attachments();
                 s.queue.anon_id = Uuid::new_v4().to_string();
                 s.queue.distinct_id = s.queue.anon_id.clone();
                 s.queue.registered.clear();
@@ -1235,3 +1270,7 @@ mod performance_tests;
 
 #[path = "summaries.rs"]
 mod summaries;
+
+#[cfg(test)]
+#[path = "attachments_tests.rs"]
+mod attachments_tests;

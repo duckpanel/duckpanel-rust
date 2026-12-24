@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 use uuid::Uuid;
 
-fn options() -> Options {
+pub(super) fn options() -> Options {
     Options {
         endpoint: "http://127.0.0.1:0".into(),
         storage_directory: Some(
