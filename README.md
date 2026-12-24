@@ -201,6 +201,7 @@ A segfault after a caught panic still gets its own report.
 
 ### Platforms and limits
 
+- Native crash capture and hang errors work on macOS and Linux only.
 - Tested on macOS arm64 and x86_64 and Linux aarch64. Linux x86_64 is untested.
 - Stack overflow capture relies on Rust's alternate signal stack on the main
   thread and threads started with `std::thread`. It doesn't cover foreign
