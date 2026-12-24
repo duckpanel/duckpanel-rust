@@ -1,3 +1,5 @@
+mod common;
+use common::measurements;
 use serde_json::{Value, json};
 use tauri::Manager;
 use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder, mock_context, noop_assets};
@@ -242,18 +244,7 @@ fn webview_timings_and_screens() {
     );
     invoke("capture_error", json!({"message":"orders"}));
     app.state::<duckpanel::Client>().start_flush();
-    let path = storage
-        .path()
-        .read_dir()
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.extension().is_some_and(|x| x == "json"))
-        .unwrap();
-    let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let bytes: Vec<u8> = serde_json::from_value(saved["outbox"][0]["body"].clone()).unwrap();
-    let batch: Value = serde_json::from_reader(flate2::read::GzDecoder::new(&bytes[..])).unwrap();
-    let events = batch["events"].as_array().unwrap();
+    let events = common::batch_events(&storage);
     assert_eq!(events.len(), 4);
     assert_eq!(events[0]["event"], "$timing");
     assert_eq!(events[0]["props"]["$name"], "load");
@@ -266,4 +257,53 @@ fn webview_timings_and_screens() {
     assert_eq!(events[2]["props"]["$duration_ms"], 240);
     assert_eq!(events[3]["props"]["$screen_name"], "/orders/*");
     app.state::<duckpanel::Client>().opt_out();
+}
+
+#[test]
+fn only_first_paint_can_record_cold_start() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    };
+    for (enabled, first) in [(true, 812), (false, 812), (true, 60001)] {
+        let storage = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let clock = Arc::new(AtomicU64::new(0));
+        let now = clock.clone();
+        let options = duckpanel::Options {
+            endpoint: "http://127.0.0.1:0".into(),
+            storage_directory: Some(storage.path().into()),
+            monotonic_clock: Some(Arc::new(move || now.load(Relaxed) as f64)),
+            performance: duckpanel::PerformanceOptions {
+                app_start: enabled,
+                hangs: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut context = mock_context(noop_assets());
+        context.runtime_authority_mut().__allow_command(
+            "plugin:duckpanel|painted".into(),
+            tauri::utils::acl::ExecutionContext::Local,
+        );
+        let app = mock_builder()
+            .plugin(tauri_plugin_duckpanel::init("test", options))
+            .build(context)
+            .unwrap();
+        for (label, time) in [("main", first), ("other", first.max(900))] {
+            let view = tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+                .build()
+                .unwrap();
+            clock.store(time, Relaxed);
+            call(&view, "painted", json!({}));
+        }
+        let events = measurements(&app.state::<duckpanel::Client>(), &storage);
+        if enabled && first == 812 {
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["event"], "$app_start");
+            assert_eq!(events[0]["props"]["$start_kind"], "cold");
+            assert_eq!(events[0]["props"]["$duration_ms"], 812);
+        } else {
+            assert!(events.is_empty());
+        }
+    }
 }

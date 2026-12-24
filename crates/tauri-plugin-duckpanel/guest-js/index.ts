@@ -115,6 +115,7 @@ async function measureScreen(command: string, args: Properties): Promise<void> {
 }
 
 export function screen(name: string): Promise<void> {
+  if (!name) return Promise.resolve();
   return measureScreen("plugin:duckpanel|screen", { name });
 }
 

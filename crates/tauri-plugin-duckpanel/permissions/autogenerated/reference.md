@@ -10,6 +10,7 @@ Allows all Duckpanel commands.
 - `allow-route`
 - `allow-route-name`
 - `allow-screen-load`
+- `allow-painted`
 - `allow-track`
 - `allow-identify`
 - `allow-register`
@@ -210,6 +211,32 @@ Enables the opt_out command without any pre-configured scope.
 <td>
 
 Denies the opt_out command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`duckpanel:allow-painted`
+
+</td>
+<td>
+
+Enables the painted command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`duckpanel:deny-painted`
+
+</td>
+<td>
+
+Denies the painted command without any pre-configured scope.
 
 </td>
 </tr>

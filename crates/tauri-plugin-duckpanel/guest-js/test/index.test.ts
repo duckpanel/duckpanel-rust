@@ -117,3 +117,13 @@ test("failed screen and route calls resolve without scheduling a load", async ()
   await sdk.route("/");
   expect(frame).not.toHaveBeenCalled();
 });
+
+test("an empty screen never schedules a load for the previous screen", async () => {
+  const frame = vi.fn();
+  vi.stubGlobal("requestAnimationFrame", frame);
+  const invoke = vi.fn();
+  mockIPC(invoke);
+  await sdk.screen("");
+  expect(invoke).not.toHaveBeenCalled();
+  expect(frame).not.toHaveBeenCalled();
+});

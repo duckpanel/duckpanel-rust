@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-painted"
+description = "Enables the painted command without any pre-configured scope."
+commands.allow = ["painted"]
+
+[[permission]]
+identifier = "deny-painted"
+description = "Denies the painted command without any pre-configured scope."
+commands.deny = ["painted"]

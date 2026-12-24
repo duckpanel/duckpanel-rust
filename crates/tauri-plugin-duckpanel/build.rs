@@ -5,6 +5,7 @@ const COMMANDS: &[&str] = &[
     "route",
     "route_name",
     "screen_load",
+    "painted",
     "track",
     "identify",
     "register",

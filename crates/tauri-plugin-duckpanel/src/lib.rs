@@ -1,5 +1,6 @@
 mod commands;
 mod stack;
+mod watchdog;
 
 use std::time::{Duration, Instant};
 use tauri::{
@@ -12,7 +13,9 @@ pub fn init<R: Runtime>(key: &str, mut options: duckpanel::Options) -> TauriPlug
     const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
     let mut last_exit_wait: Option<Instant> = None;
     Builder::new("duckpanel")
+        .js_init_script(include_str!("init.js"))
         .invoke_handler(tauri::generate_handler![
+            commands::painted,
             commands::time,
             commands::time_end,
             commands::screen,
@@ -40,7 +43,10 @@ pub fn init<R: Runtime>(key: &str, mut options: duckpanel::Options) -> TauriPlug
                 .app_version
                 .get_or_insert_with(|| app.package_info().version.to_string());
             options.sdk_name = Some("tauri");
+            let threshold = options.hang_threshold;
             if let Some(client) = duckpanel::Client::new(&key, options) {
+                app.manage(commands::Painted::default());
+                watchdog::start(app, &client, threshold);
                 app.manage(client);
             }
             Ok(())

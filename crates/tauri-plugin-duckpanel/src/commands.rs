@@ -134,3 +134,13 @@ pub fn screen_load(client: State<'_, Client>, request: tauri::ipc::Request<'_>) 
         client.record_screen_load(ms);
     }
 }
+
+#[derive(Default)]
+pub struct Painted(std::sync::atomic::AtomicBool);
+
+#[tauri::command]
+pub fn painted(client: State<'_, Client>, seen: State<'_, Painted>) {
+    if !seen.0.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        client.record_app_start(client.monotonic_ms(), false);
+    }
+}
