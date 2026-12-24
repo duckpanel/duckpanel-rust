@@ -79,6 +79,7 @@ fn cycle(
     let elapsed = loop {
         match wait.recv_timeout(INTERVAL) {
             Ok(ms) => break ms,
+            // The event loop dropped the ping (the app is exiting): a saved stack stays, so the next launch reports a fatal Hang, on purpose.
             Err(mpsc::RecvTimeoutError::Disconnected) => return false,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -166,6 +167,114 @@ mod tests {
                 .unwrap();
             assert_eq!(hang["props"]["$duration_ms"], delay);
         }
+    }
+
+    #[cfg(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn sampled_stack_is_sent_unless_the_ping_arrived_while_sampling() {
+        use std::sync::{Mutex, atomic::AtomicBool};
+        // A real thread kept parked, sampled as the blocked main thread.
+        let stop = Arc::new(AtomicBool::new(false));
+        let (send, receive) = mpsc::channel();
+        let parked = {
+            let stop = stop.clone();
+            thread::spawn(move || {
+                send.send(duckpanel::ThreadHandle::current()).unwrap();
+                while !stop.load(Relaxed) {
+                    thread::park();
+                }
+            })
+        };
+        let handle = receive.recv().unwrap();
+        let saved = |storage: &tempfile::TempDir| {
+            storage
+                .path()
+                .read_dir()
+                .unwrap()
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|x| x == "hang"))
+        };
+        for ping_while_sampling in [false, true] {
+            let storage = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+            let clock = Arc::new(AtomicU64::new(0));
+            let now = clock.clone();
+            let client = Client::new(
+                "test",
+                duckpanel::Options {
+                    endpoint: "http://127.0.0.1:0".into(),
+                    storage_directory: Some(storage.path().into()),
+                    monotonic_clock: Some(Arc::new(move || now.load(Relaxed) as f64)),
+                    capture_errors: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(client.hang_errors_on());
+            type Ping = Box<dyn FnOnce() + Send>;
+            let slot: Arc<Mutex<Option<Ping>>> = Arc::default();
+            let held = slot.clone();
+            let dir = storage.path().to_owned();
+            let mut sampled = false;
+            assert!(cycle(
+                &client,
+                250.,
+                2000.,
+                || {
+                    sampled = true;
+                    let stack = duckpanel::sample(&handle);
+                    assert!(stack.is_some());
+                    if ping_while_sampling {
+                        // The main thread resumes before the watchdog checks.
+                        held.lock().unwrap().take().unwrap()();
+                    }
+                    stack
+                },
+                |_| clock.store(100, Relaxed),
+                |ping| {
+                    clock.fetch_add(2500, Relaxed);
+                    if ping_while_sampling {
+                        *slot.lock().unwrap() = Some(ping);
+                    } else {
+                        thread::spawn(move || {
+                            // Ping once the stack is saved; a panic here
+                            // drops the ping and fails the cycle.
+                            let start = std::time::Instant::now();
+                            while !dir
+                                .read_dir()
+                                .unwrap()
+                                .flatten()
+                                .any(|e| e.path().extension().is_some_and(|x| x == "hang"))
+                            {
+                                assert!(start.elapsed() < Duration::from_secs(10));
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            ping();
+                        });
+                    }
+                    Ok(())
+                }
+            ));
+            assert!(sampled);
+            assert!(!saved(&storage));
+            let events = common::measurements(&client, &storage);
+            assert_eq!(events.iter().filter(|e| e["event"] == "$hang").count(), 1);
+            let errors: Vec<_> = events.iter().filter(|e| e["event"] == "$error").collect();
+            if ping_while_sampling {
+                assert!(errors.is_empty(), "{errors:?}");
+            } else {
+                assert_eq!(errors.len(), 1);
+                let p = &errors[0]["props"];
+                assert_eq!(p["$error_type"], "Hang");
+                assert_eq!(p["$fatal"], false);
+                assert!(!p["$frames"].as_array().unwrap().is_empty());
+            }
+        }
+        stop.store(true, Relaxed);
+        parked.thread().unpark();
+        parked.join().unwrap();
     }
 
     #[test]
