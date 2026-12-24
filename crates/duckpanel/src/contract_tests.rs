@@ -1,6 +1,6 @@
 use crate::{
     ttl::Ttl,
-    validation::validate_track,
+    validation::{validate_event, validate_track},
     wire::{Event, batch},
 };
 use serde_json::{Map, Value, json};
@@ -45,7 +45,35 @@ fn requests() {
 #[test]
 fn track_limits() {
     let mut props = Map::new();
-    for name in ["".to_string(), "$error".into(), "🦆".repeat(256)] {
+    assert_eq!(
+        validate_track("$error", &props),
+        Err("duckpanel: $error is the SDK's own report name, ignored")
+    );
+    for name in [
+        "$timing",
+        "$app_start",
+        "$screen_load",
+        "$web_vitals",
+        "$hang",
+        "$frame_stats",
+        "$network_stats",
+    ] {
+        assert_eq!(
+            validate_track(name, &props).unwrap_err(),
+            format!("duckpanel: {name} is the SDK's own event name, ignored")
+        );
+    }
+    assert!(
+        validate_event(
+            "$timing",
+            &Map::from_iter([
+                ("$name".into(), json!("load")),
+                ("$duration_ms".into(), json!(1))
+            ])
+        )
+        .is_ok()
+    );
+    for name in ["".to_string(), "🦆".repeat(256)] {
         assert!(
             validate_track(&name, &props)
                 .unwrap_err()

@@ -42,6 +42,8 @@ fn scoped_requests_and_limits() {
         Default::default(),
     );
     assert_eq!(warnings.load(Ordering::Relaxed), 4);
+    client.track("a", "$timing", Properties::new(), Default::default());
+    assert_eq!(warnings.load(Ordering::Relaxed), 5);
     let state = client.shared().state.lock().unwrap();
     assert_eq!(state.queue.pending.len(), 2);
     for e in &state.queue.pending {
@@ -52,7 +54,7 @@ fn scoped_requests_and_limits() {
     drop(state);
     client.shutdown();
     client.flush();
-    assert!(warnings.load(Ordering::Relaxed) >= 5);
+    assert!(warnings.load(Ordering::Relaxed) >= 6);
 }
 #[test]
 fn capture_sites() {

@@ -496,3 +496,41 @@ fn endpoint_retry() {
         .unwrap();
     drop(client);
 }
+
+#[test]
+fn reserved_track_names() {
+    let server = Server::new();
+    let c = server.client();
+    for name in [
+        "$error",
+        "$timing",
+        "$app_start",
+        "$screen_load",
+        "$web_vitals",
+        "$hang",
+        "$frame_stats",
+        "$network_stats",
+    ] {
+        c.track(name, Properties::new(), None);
+    }
+    c.track("valid", Properties::new(), None);
+    c.identify("u");
+    let props = Properties::from_iter([("points".into(), json!(1))]);
+    c.set_user_properties(props.clone());
+    c.set_once(props);
+    c.increment("points", None);
+    c.capture_error(&std::io::Error::other("failure"), Properties::new());
+    c.start_flush();
+    let batch = body(&server.answer(200));
+    let names: Vec<_> = batch["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["valid", "$identify", "$set", "$set_once", "$add", "$error"]
+    );
+    assert!(c.flush());
+}

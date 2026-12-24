@@ -1,9 +1,48 @@
 use serde_json::{Map, Value};
 
+const RESERVED_EVENTS: &[(&str, &str)] = &[
+    (
+        "$error",
+        "duckpanel: $error is the SDK's own report name, ignored",
+    ),
+    (
+        "$timing",
+        "duckpanel: $timing is the SDK's own event name, ignored",
+    ),
+    (
+        "$app_start",
+        "duckpanel: $app_start is the SDK's own event name, ignored",
+    ),
+    (
+        "$screen_load",
+        "duckpanel: $screen_load is the SDK's own event name, ignored",
+    ),
+    (
+        "$web_vitals",
+        "duckpanel: $web_vitals is the SDK's own event name, ignored",
+    ),
+    (
+        "$hang",
+        "duckpanel: $hang is the SDK's own event name, ignored",
+    ),
+    (
+        "$frame_stats",
+        "duckpanel: $frame_stats is the SDK's own event name, ignored",
+    ),
+    (
+        "$network_stats",
+        "duckpanel: $network_stats is the SDK's own event name, ignored",
+    ),
+];
+
 pub(crate) fn validate_track(name: &str, merged: &Map<String, Value>) -> Result<(), &'static str> {
-    if name == "$error" {
-        return Err("duckpanel: $error is the SDK's own report name, ignored");
+    if let Some((_, warning)) = RESERVED_EVENTS.iter().find(|(event, _)| *event == name) {
+        return Err(warning);
     }
+    validate_event(name, merged)
+}
+
+pub(crate) fn validate_event(name: &str, merged: &Map<String, Value>) -> Result<(), &'static str> {
     if name.is_empty() || name.chars().nth(255).is_some() {
         return Err("duckpanel: event name must contain 1 to 255 characters; event dropped");
     }
