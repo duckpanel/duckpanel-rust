@@ -35,6 +35,17 @@ pub struct Batch {
     pub attempts: u32,
     #[serde(skip, default = "Instant::now")]
     pub due: Instant,
+    #[serde(skip)]
+    pub attachment_ids: Vec<String>,
+}
+fn attachment_ids(event: &Event) -> impl Iterator<Item = String> + '_ {
+    event
+        .props
+        .get("$attachments")
+        .and_then(|a| a.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|a| Some(a.get("id")?.as_str()?.to_owned()))
 }
 fn draw_sample() -> f64 {
     // The low 53 bits exclude the UUID version and variant.
@@ -128,12 +139,15 @@ impl Queue {
         }
         true
     }
-    pub fn limit(&mut self, cap: usize) {
+    pub fn limit(&mut self, cap: usize) -> Vec<String> {
+        let mut discarded = Vec::new();
         let mut total = self.len();
         while total > cap {
             let count = if let Some(batch) = self.outbox.pop_front() {
+                discarded.extend(batch.attachment_ids);
                 batch.count
-            } else if self.pending.pop_front().is_some() {
+            } else if let Some(event) = self.pending.pop_front() {
+                discarded.extend(attachment_ids(&event));
                 1
             } else {
                 break;
@@ -141,6 +155,7 @@ impl Queue {
             self.dropped = self.dropped.saturating_add(count as u64);
             total = total.saturating_sub(count);
         }
+        discarded
     }
     pub fn build(&mut self, size: usize, name: &'static str) {
         while !self.pending.is_empty() {
@@ -159,6 +174,7 @@ impl Queue {
                     json: Default::default(),
                 }
                 .into(),
+                attachment_ids: events[..count].iter().flat_map(attachment_ids).collect(),
                 count,
                 attempts: 0,
                 due: Instant::now(),

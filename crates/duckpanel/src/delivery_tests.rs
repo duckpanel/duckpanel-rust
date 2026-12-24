@@ -9,12 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Server {
-    listener: TcpListener,
-    options: Options,
+pub(crate) struct Server {
+    pub(crate) listener: TcpListener,
+    pub(crate) options: Options,
 }
 impl Server {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
@@ -29,13 +29,16 @@ impl Server {
             listener,
         }
     }
-    fn client(&self) -> Client {
+    pub(crate) fn client(&self) -> Client {
         Client::new("a&b", self.options.clone()).unwrap()
     }
-    fn request(&self) -> (TcpStream, Vec<u8>) {
+    pub(crate) fn request(&self) -> (TcpStream, Vec<u8>) {
         self.request_at("/v1/batch")
     }
     fn request_at(&self, path: &str) -> (TcpStream, Vec<u8>) {
+        self.receive(&format!("POST {path}?key=a%26b "), None)
+    }
+    pub(crate) fn receive(&self, line: &str, token: Option<&str>) -> (TcpStream, Vec<u8>) {
         let start = Instant::now();
         self.listener.set_nonblocking(true).unwrap();
         let mut socket = loop {
@@ -43,7 +46,8 @@ impl Server {
                 Ok((s, _)) => break s,
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
-                        && start.elapsed() < Duration::from_secs(5) =>
+                        && start.elapsed()
+                            < Duration::from_secs(if token.is_some() { 12 } else { 5 }) =>
                 {
                     thread::park_timeout(Duration::from_millis(2))
                 }
@@ -56,16 +60,22 @@ impl Server {
             .unwrap();
         let mut reader = BufReader::new(&mut socket);
         let mut lines = reader.by_ref().lines().map(Result::unwrap);
-        assert!(
-            lines
-                .next()
-                .unwrap()
-                .starts_with(&format!("POST {path}?key=a%26b "))
-        );
+        assert!(lines.next().unwrap().starts_with(line));
         let headers: Vec<_> = lines
             .take_while(|l| !l.is_empty())
-            .map(|l| l.to_ascii_lowercase())
+            .map(|l| {
+                if l.to_ascii_lowercase().starts_with("authorization:") {
+                    assert_eq!(
+                        l.split_once(": ").unwrap().1,
+                        format!("Bearer {}", token.unwrap())
+                    );
+                }
+                l.to_ascii_lowercase()
+            })
             .collect();
+        if token.is_some() {
+            assert!(headers.iter().any(|h| h.starts_with("authorization:")));
+        }
         assert!(headers.iter().any(|h| h == "content-type: text/plain"));
         assert!(!headers.iter().any(|h| h.starts_with("content-encoding:")));
         let size = headers

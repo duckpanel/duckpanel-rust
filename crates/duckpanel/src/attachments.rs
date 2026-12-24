@@ -114,10 +114,10 @@ impl Client {
 
 pub(super) struct Held {
     pub(super) bytes: Vec<u8>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) content_type: &'static str,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) captured: SystemTime,
+    attempts: u32,
+    wanted: Option<(String, Instant)>,
 }
 
 fn cap(lines: &mut Vec<String>) {
@@ -229,8 +229,86 @@ impl Shared {
                 bytes,
                 content_type: "text/plain",
                 captured,
+                attempts: 0,
+                wanted: None,
             },
         );
         Ok(())
+    }
+}
+
+const LIFETIME: Duration = Duration::from_secs(86400);
+impl Held {
+    fn remaining(&self) -> Duration {
+        LIFETIME.saturating_sub(self.captured.elapsed().unwrap_or_default())
+    }
+}
+impl Shared {
+    pub(super) fn resolve(&self, ids: &[String], answer: Option<&Value>) {
+        if ids.is_empty() {
+            return;
+        }
+        let requests = answer
+            .and_then(|v| v.get("attachments"))
+            .and_then(Value::as_array);
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        for id in ids {
+            let token = requests.into_iter().flatten().find_map(|item| {
+                if item.get("id")?.as_str()? != id {
+                    return None;
+                }
+                let t = item.get("token")?.as_str()?;
+                (!t.is_empty() && !t.chars().any(char::is_control)).then_some(t)
+            });
+            if let Some(token) = token {
+                if let Some(log) = held.get_mut(id) {
+                    log.wanted = Some((token.into(), Instant::now()));
+                }
+            } else {
+                held.remove(id);
+            }
+        }
+    }
+    pub(super) fn next_attachment(&self, now: Instant) -> Option<Instant> {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|_, h| !h.remaining().is_zero());
+        held.values()
+            .map(|h| {
+                let expires = now + h.remaining();
+                h.wanted
+                    .as_ref()
+                    .map_or(expires, |(_, due)| expires.min(*due))
+            })
+            .min()
+    }
+    pub(super) fn upload(&self, transport: &Transport) {
+        let job = self
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find_map(|(id, h)| {
+                let (token, due) = h.wanted.as_ref()?;
+                (*due <= Instant::now() && !h.remaining().is_zero())
+                    .then(|| (id.clone(), token.clone(), h.content_type, h.bytes.clone()))
+            });
+        let Some((id, token, content_type, bytes)) = job else {
+            return;
+        };
+        if self.opted_out.load(Ordering::Acquire) {
+            return;
+        }
+        let retry = transport.upload_retry(&id, &token, content_type, &bytes);
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(h) = held.get_mut(&id) else { return };
+        h.attempts += 1;
+        if retry && h.attempts < 5 && !h.remaining().is_zero() {
+            h.wanted = Some((
+                token,
+                Instant::now() + crate::transport::backoff(h.attempts - 1),
+            ));
+        } else {
+            held.remove(&id);
+        }
     }
 }

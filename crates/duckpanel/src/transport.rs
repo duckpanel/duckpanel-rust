@@ -1,8 +1,16 @@
 use std::time::Duration;
 use uuid::Uuid;
+pub enum Answer {
+    Retry,
+    Drop,
+    Success(Vec<u8>),
+}
+fn retry(status: u16) -> bool {
+    matches!(status, 429 | 500..=599)
+}
 pub struct Transport {
     agent: ureq::Agent,
-    url: String,
+    endpoint: String,
     key: String,
 }
 impl Transport {
@@ -13,22 +21,45 @@ impl Transport {
             .timeout_global(Some(timeout))
             .build()
             .into();
-        let url = format!("{}/v1/batch", endpoint.trim_end_matches('/'));
+
         Self {
             agent,
-            url,
+            endpoint: endpoint.trim_end_matches('/').into(),
             key: key.into(),
         }
     }
     pub fn should_retry(&self, body: &[u8]) -> bool {
+        matches!(self.batch(body), Answer::Retry)
+    }
+    pub fn batch(&self, body: &[u8]) -> Answer {
         match self
             .agent
-            .post(&self.url)
+            .post(format!("{}/v1/batch", self.endpoint))
             .query("key", &self.key)
             .header("Content-Type", "text/plain")
             .send(body)
         {
-            Ok(r) => matches!(r.status().as_u16(), 429 | 500..=599),
+            Ok(mut r) if r.status().is_success() => Answer::Success(
+                r.body_mut()
+                    .with_config()
+                    .limit(65536)
+                    .read_to_vec()
+                    .unwrap_or_default(),
+            ),
+            Ok(r) if !retry(r.status().as_u16()) => Answer::Drop,
+            _ => Answer::Retry,
+        }
+    }
+    pub fn upload_retry(&self, id: &str, token: &str, content_type: &str, bytes: &[u8]) -> bool {
+        match self
+            .agent
+            .put(format!("{}/v1/attachments/{id}", self.endpoint))
+            .query("key", &self.key)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", content_type)
+            .send(bytes)
+        {
+            Ok(r) => retry(r.status().as_u16()),
             Err(_) => true,
         }
     }

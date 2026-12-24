@@ -999,7 +999,7 @@ impl Shared {
             }
         }
         state.queue.pending.push_back(event);
-        state.queue.limit(opts.max_queued_events);
+        shared.resolve(&state.queue.limit(opts.max_queued_events), None);
         state
             .deadline
             .get_or_insert_with(|| Instant::now() + opts.flush_interval);
@@ -1163,6 +1163,7 @@ impl Shared {
     }
     fn run(&self, transport: Transport) {
         let mut state = self.state.lock().unwrap();
+        let mut prefer_upload = false;
         while !state.stopped {
             #[cfg(test)]
             if state.worker_held {
@@ -1189,16 +1190,42 @@ impl Shared {
                 }
                 continue;
             }
-            if let Some(batch) = state.queue.outbox.iter().find(|b| b.due <= now) {
+            let attachment = self.next_attachment(now);
+            let batch = state.queue.outbox.iter().find(|b| b.due <= now);
+            if !state.opted_out
+                && attachment.is_some_and(|t| t <= now)
+                && (prefer_upload || batch.is_none())
+            {
+                drop(state);
+                self.upload(&transport);
+                state = self.state.lock().unwrap();
+                self.changed.notify_all();
+                prefer_upload = false;
+                continue;
+            }
+            if let Some(batch) = batch {
+                prefer_upload = true;
+                let ids = batch.attachment_ids.clone();
                 let body = batch.body.clone();
                 drop(state);
-                let retry = transport.should_retry(&body.bytes);
+                use crate::transport::Answer;
+                let result = transport.batch(&body.bytes);
+                let retry = matches!(result, Answer::Retry);
+                let answer = match result {
+                    Answer::Success(bytes) if !ids.is_empty() => {
+                        serde_json::from_slice(&bytes).ok()
+                    }
+                    _ => None,
+                };
                 state = self.state.lock().unwrap();
                 if state.stopped {
                     break;
                 }
                 // The in-flight batch may have been evicted or cleared while HTTP ran.
                 if state.queue.complete(&body, retry) {
+                    if !retry {
+                        self.resolve(&ids, answer.as_ref());
+                    }
                     let warn = self.save(&mut state);
                     self.changed.notify_all();
                     if warn {
@@ -1219,6 +1246,7 @@ impl Shared {
                 .outbox
                 .iter()
                 .map(|b| b.due)
+                .chain(attachment)
                 .chain(poll_frames.then(|| now + Duration::from_secs(1)))
                 .chain(state.summary_deadline)
                 .chain(state.deadline)

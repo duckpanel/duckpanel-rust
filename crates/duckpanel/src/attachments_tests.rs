@@ -334,3 +334,156 @@ fn failed_queue_releases_log() {
     assert_eq!(result, Err("queue failed"));
     assert!(c.shared().held.lock().unwrap().is_empty());
 }
+
+use crate::delivery_tests::Server;
+use std::net::TcpStream;
+
+fn queued(count: usize) -> (Server, Client, String) {
+    let mut server = Server::new();
+    server.options.attach_logs = true;
+    server.options.flush_at = count;
+    let c = server.client();
+    c.hold_worker(true);
+    c.record_log("sample");
+    for i in 0..count {
+        c.capture_unhandled_with(&format!("error{i}"), "", vec![], Properties::new());
+    }
+    let held = c.shared().held.lock().unwrap();
+    assert_eq!(held.len(), count);
+    let id = held.keys().next().unwrap().clone();
+    drop(held);
+    (server, c, id)
+}
+
+fn answer(mut socket: TcpStream, status: u16, body: &str) {
+    write!(
+        socket,
+        "HTTP/1.1 {status} test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+fn wanted(id: &str) -> String {
+    serde_json::json!({"attachments":[{"id":id,"token":format!("t-{id}")}]}).to_string()
+}
+fn put(server: &Server, c: &Client, id: &str) -> TcpStream {
+    let (socket, bytes) = server.receive(
+        &format!("PUT /v1/attachments/{id}?key=a%26b "),
+        Some(&format!("t-{id}")),
+    );
+    let held = c.shared().held.lock().unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(bytes, held[id].bytes);
+    socket
+}
+fn finished(server: &Server, c: &Client) {
+    let shared = c.shared();
+    let (state, timeout) = shared
+        .changed
+        .wait_timeout_while(shared.state.lock().unwrap(), Duration::from_secs(3), |s| {
+            !s.queue.outbox.is_empty() || !shared.held.lock().unwrap().is_empty()
+        })
+        .unwrap();
+    drop(state);
+    assert!(
+        !timeout.timed_out(),
+        "delivery did not clear held attachments"
+    );
+    assert_eq!(
+        server.listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+#[test]
+fn upload_wanted_only() {
+    for (count, status) in [(1, 200), (2, 409), (1, 400)] {
+        let (server, c, id) = queued(count);
+        c.hold_worker(false);
+        answer(server.request().0, 200, &wanted(&id));
+        answer(put(&server, &c, &id), status, "");
+        finished(&server, &c);
+    }
+}
+#[test]
+fn discard_unwanted() {
+    for (status, body) in [
+        (200, "{}"),
+        (200, "bad"),
+        (200, r#"{"attachments":{}}"#),
+        (200, r#"{"attachments":[{"id":"ID","token":""}]}"#),
+        (200, r#"{"attachments":[{"id":"ID","token":"a\nb"}]}"#),
+        (200, &wanted("unknown")),
+        (400, &wanted("ID")),
+        (200, &format!("{}{}", wanted("ID"), " ".repeat(65536))),
+    ] {
+        let (server, c, id) = queued(1);
+        c.hold_worker(false);
+        answer(server.request().0, status, &body.replace("ID", &id));
+        finished(&server, &c);
+    }
+}
+
+#[test]
+fn upload_retry_and_limit() {
+    for statuses in [&[503, 200][..], &[429, 503, 503, 503, 503]] {
+        let (server, c, id) = queued(1);
+        c.hold_worker(false);
+        answer(server.request().0, 200, &wanted(&id));
+        let mut start = None;
+        for &status in statuses {
+            let socket = put(&server, &c, &id);
+            if let Some(first) = start {
+                assert!(Instant::now().duration_since(first) >= Duration::from_millis(790));
+            } else {
+                start = Some(Instant::now());
+            }
+            answer(socket, status, "");
+        }
+        finished(&server, &c);
+    }
+}
+#[test]
+fn clear_during_upload() {
+    for clear in [Client::reset, Client::opt_out] {
+        let (server, c, id) = queued(1);
+        c.hold_worker(false);
+        answer(server.request().0, 200, &wanted(&id));
+        let socket = put(&server, &c, &id);
+        clear(&c);
+        answer(socket, 503, "");
+        c.opt_in();
+        c.track("marker", Properties::new(), None);
+        answer(server.request().0, 200, "{}");
+        finished(&server, &c);
+    }
+}
+#[test]
+fn expired_log_is_never_uploaded() {
+    let (server, c, id) = queued(1);
+    c.shared()
+        .held
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .captured -= Duration::from_secs(86400);
+    c.hold_worker(false);
+    answer(server.request().0, 200, &wanted(&id));
+    finished(&server, &c);
+}
+#[test]
+fn eviction_discards_log() {
+    let mut server = Server::new();
+    server.options.attach_logs = true;
+    server.options.max_queued_events = 100;
+    server.options.flush_at = 1;
+    let c = server.client();
+    c.hold_worker(true);
+    c.record_log("sample");
+    c.capture_unhandled_with("error", "", vec![], Properties::new());
+    assert_eq!(c.shared().held.lock().unwrap().len(), 1);
+    for _ in 0..100 {
+        c.track("marker", Properties::new(), None);
+    }
+    assert!(c.shared().held.lock().unwrap().is_empty());
+}
