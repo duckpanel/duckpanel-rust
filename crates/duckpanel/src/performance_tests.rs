@@ -398,13 +398,15 @@ fn summary_consent_and_rollover() {
     c.run_due();
     assert!(pending(&c).is_empty());
     c.record_frame(-1.);
+    c.record_frame(-0.4);
     c.record_call("api", "get", f64::NAN, None);
     c.record_frame(f64::INFINITY);
-    p.warnings(3);
+    p.warnings(4);
     assert!(c.summary_deadline().is_none());
     c.record_frame(1.);
     c.reset();
     p.advance(60000.);
+    c.run_due();
     c.record_frame(5.);
     assert_eq!(pending(&c).len(), 1);
     p.advance(60000.);
@@ -429,4 +431,32 @@ fn summary_final_batches() {
             serde_json::from_reader(flate2::read::GzDecoder::new(bytes.as_slice())).unwrap();
         assert_eq!(batch["events"][0]["event"], "$frame_stats");
     }
+}
+
+#[test]
+fn summary_waits_for_due_check() {
+    let p = Probe::default();
+    let c = p.client();
+    c.record_frame(1.);
+    p.advance(60001.);
+    c.record_frame(5.);
+    assert!(pending(&c).is_empty());
+    c.run_due();
+    let events = pending(&c);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].props["$buckets"][0], 1);
+    assert_eq!(events[0].props["$buckets"][1], 1);
+}
+
+#[test]
+fn summary_rearms_for_remaining_time() {
+    let p = Probe::default();
+    let c = p.client();
+    c.record_frame(1.);
+    p.advance(45000.);
+    let remaining = Duration::from_secs(15);
+    let earliest = Instant::now() + remaining;
+    c.run_due();
+    let latest = Instant::now() + remaining;
+    assert!((earliest..=latest).contains(&c.summary_deadline().unwrap()));
 }

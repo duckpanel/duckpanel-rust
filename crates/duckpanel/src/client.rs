@@ -397,43 +397,35 @@ impl Client {
     }
     fn record(&self, ms: f64, add: impl FnOnce(&mut summaries::Window, &str)) {
         let shared = self.shared();
-        if !ms.is_finite() || ms.round() < 0. {
+        if !ms.is_finite() || ms < 0. {
             (shared.options.logger)("duckpanel: invalid duration; measurement dropped");
             return;
         }
-        loop {
-            let now = (shared.clock)();
-            let mut perf = shared.perf.lock().unwrap_or_else(|e| e.into_inner());
-            if shared.opted_out.load(Ordering::Relaxed) {
-                return;
+        let now = (shared.clock)();
+        let mut perf = shared.perf.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.opted_out.load(Ordering::Relaxed) {
+            return;
+        }
+        let Perf { window, screen } = &mut *perf;
+        let opening = window.is_none();
+        add(
+            window.get_or_insert_with(|| summaries::Window::new(now)),
+            screen.as_deref().unwrap_or("unknown"),
+        );
+        drop(perf);
+        if opening {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if shared
+                .perf
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .window
+                .is_some()
+            {
+                state.summary_deadline.get_or_insert(deadline);
+                shared.changed.notify_all();
             }
-            let Perf { window, screen } = &mut *perf;
-            if window.as_ref().is_some_and(|w| w.remaining(now) <= 0.) {
-                drop(perf);
-                self.run_due();
-                continue;
-            }
-            let opening = window.is_none();
-            add(
-                window.get_or_insert_with(|| summaries::Window::new(now)),
-                screen.as_deref().unwrap_or("unknown"),
-            );
-            drop(perf);
-            if opening {
-                let deadline = Instant::now() + Duration::from_secs(60);
-                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                if shared
-                    .perf
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .window
-                    .is_some()
-                {
-                    state.summary_deadline.get_or_insert(deadline);
-                    shared.changed.notify_all();
-                }
-            }
-            break;
         }
     }
     #[cfg(test)]
