@@ -291,7 +291,7 @@ impl ServerContext {
             None,
             Some(loc.file().into()),
             Some(loc.line()),
-            Some(loc.column()),
+            loc.column().checked_sub(1),
             true,
         );
         if let Some(report) = errors::build_report(
@@ -501,7 +501,7 @@ fn install(handle: &Arc<Handle>) {
                             None,
                             Some(loc.file().into()),
                             Some(loc.line()),
-                            Some(loc.column()),
+                            loc.column().checked_sub(1),
                             true,
                         )
                     })

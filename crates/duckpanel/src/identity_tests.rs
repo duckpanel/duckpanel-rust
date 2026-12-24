@@ -232,6 +232,7 @@ fn manual_error_hook_before_limit() {
             release: Some("1+2".into()),
             environment: Some("development".into()),
             before_send: Some(Arc::new(|mut r| {
+                assert_eq!(r["$mechanism"], "exception");
                 if r["$context"]["drop"] == true {
                     return None;
                 }
@@ -252,6 +253,7 @@ fn manual_error_hook_before_limit() {
     let events = snapshot(&c).0;
     assert_eq!(events.len(), 6);
     for e in &events[1..] {
+        assert_eq!(e.props["$mechanism"], "exception");
         assert_eq!(e.props["$error_message"], "edited");
         assert_eq!(e.props["$environment"], "development");
         assert_eq!(e.props["$release"], "1+2");
@@ -318,6 +320,7 @@ fn named_frames_in_order() {
         Properties::new(),
     );
     let p = &snapshot(&c).0[0].props;
+    assert_eq!(p["$mechanism"], "exception");
     assert_eq!(p["$error_type"], "RangeError");
     assert_eq!(
         p["$frames"],
@@ -361,4 +364,92 @@ fn named_frames_budget() {
     assert!(serde_json::to_vec(p).unwrap().len() <= 65536);
     assert!((1..100).contains(&p["$frames"].as_array().unwrap().len()));
     assert_eq!(p["$frames"][0]["file"].as_str().unwrap().len(), 1023);
+}
+
+#[test]
+fn runtime_frames() {
+    for (trace, site_column, expected) in [
+        ("at /app/src/main.rs:12:5", 9, Some(4)),
+        ("at /app/src/main.rs:12", 9, None),
+        ("at /app/src/main.rs:12:0", 9, None),
+        ("no symbols", 9, Some(8)),
+        ("", 0, None),
+    ] {
+        let frames = errors::parse_frames(trace, "main.rs", 12, site_column);
+        assert_eq!(frames[0]["line"], 12);
+        assert_eq!(frames[0].get("column").cloned(), expected.map(Value::from));
+    }
+}
+
+#[test]
+fn runtime_exit_and_panic() {
+    use std::fs;
+    const CHILD: &str = "DUCKPANEL_RUNTIME_DIR";
+    #[rustfmt::skip]
+    fn fail() {
+        let _ = "界"; panic!("{}", line!());
+    }
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = PathBuf::from(dir);
+        let trace = dir.join("trace");
+        std::panic::set_hook(Box::new(move |info| {
+            let loc = info.location().unwrap();
+            let data = (
+                loc.file(),
+                loc.line(),
+                loc.column(),
+                std::backtrace::Backtrace::force_capture().to_string(),
+            );
+            fs::write(&trace, serde_json::to_vec(&data).unwrap()).unwrap();
+        }));
+        let _client = init(
+            "key",
+            Options {
+                storage_directory: Some(dir),
+                capture_errors: true,
+                ..options()
+            },
+        )
+        .unwrap();
+        if std::env::var_os("DUCKPANEL_REQUEST_EXIT").is_some() {
+            std::process::exit(0);
+        }
+        assert!(std::panic::catch_unwind(fail).is_err());
+        return;
+    }
+    for exit in [true, false] {
+        let dir = options().storage_directory.unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.arg("runtime_exit_and_panic").env(CHILD, &dir);
+        child.env_remove("DUCKPANEL_REQUEST_EXIT");
+        if exit {
+            child.env("DUCKPANEL_REQUEST_EXIT", "1");
+        }
+        assert!(child.status().unwrap().success());
+        let queue = crate::storage::Store::open(Some(dir.clone()), "key")
+            .unwrap()
+            .load(&|s| panic!("{s}"))
+            .unwrap();
+        if exit {
+            assert!(queue.pending.is_empty());
+            assert!(!dir.join("trace").exists());
+        } else {
+            let (file, line, column, trace): (String, u32, u32, String) =
+                serde_json::from_slice(&fs::read(dir.join("trace")).unwrap()).unwrap();
+            let p = &queue.pending[0].props;
+            assert_eq!(p["$mechanism"], "exception");
+            let top = &p["$frames"][0];
+            assert_eq!(top, &errors::parse_frames(&trace, &file, line, column)[0]);
+            assert_eq!(p["$error_message"], line.to_string());
+            let source = include_str!("identity_tests.rs")
+                .lines()
+                .nth(line as usize - 1)
+                .unwrap();
+            assert!(source.contains("界"));
+            assert_eq!(top["line"], line);
+            assert!(top["column"].as_u64().unwrap() < source.len() as u64);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

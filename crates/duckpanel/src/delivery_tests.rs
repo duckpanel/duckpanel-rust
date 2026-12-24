@@ -455,6 +455,7 @@ fn panic_recovery() {
         let p = &events[0]["props"];
         assert_eq!(p["$fatal"], true);
         assert_eq!(p["$handled"], false);
+        assert_eq!(p["$mechanism"], "exception");
         assert_eq!(p["$error_type"], "panic");
         assert_eq!(
             p["$error_message"],

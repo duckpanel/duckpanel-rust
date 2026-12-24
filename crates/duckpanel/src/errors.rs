@@ -146,7 +146,7 @@ fn normalize(p: &mut Properties) -> Option<String> {
 
 thread_local! {static CAPTURING:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};}
 
-/// A source location. Frames without a function or file are ignored.
+/// A source location with a 1-based line and a 0-based column. Frames without a function or file are ignored.
 #[derive(Debug, Clone, serde::Serialize)]
 #[non_exhaustive]
 pub struct StackFrame {
@@ -301,23 +301,43 @@ fn panic_frames(info: &std::panic::PanicHookInfo<'_>) -> Vec<Value> {
         return vec![];
     }
     let trace = std::backtrace::Backtrace::force_capture().to_string();
+    parse_frames(&trace, site.file(), site.line(), site.column())
+}
+
+pub(super) fn parse_frames(
+    trace: &str,
+    site_file: &str,
+    site_line: u32,
+    site_column: u32,
+) -> Vec<Value> {
     let mut frames = Vec::new();
     let mut function = "";
     for line in trace.lines().map(str::trim) {
         if let Some(path) = line.strip_prefix("at ") {
-            let mut parts = path.rsplitn(3, ':');
-            let (Some(col), Some(row), Some(file)) = (parts.next(), parts.next(), parts.next())
-            else {
+            let Some((prefix, last)) = path.rsplit_once(':') else {
                 continue;
             };
-            let (Ok(column), Ok(line)) = (col.parse::<u32>(), row.parse::<u32>()) else {
+            let Ok(number) = last.parse::<u32>() else {
                 continue;
             };
-            if frames.is_empty() && (!file.ends_with(site.file()) || line != site.line()) {
+            let (file, line, column) = match prefix
+                .rsplit_once(':')
+                .and_then(|(file, row)| row.parse::<u32>().ok().map(|line| (file, line)))
+            {
+                Some((file, line)) => (file, line, number.checked_sub(1)),
+                None => (prefix, number, None),
+            };
+            if frames.is_empty() && (!file.ends_with(site_file) || line != site_line) {
                 continue;
             }
             let in_app = !file.contains("/rustc/") && !file.contains("/.cargo/");
-            frames.push(json!({"function":function,"file":file,"line":line,"column":column,"in_app":in_app}));
+            frames.push(json!(StackFrame::new(
+                Some(function.into()),
+                Some(file.into()),
+                Some(line),
+                column,
+                in_app
+            )));
             if frames.len() == 100 {
                 break;
             }
@@ -326,7 +346,13 @@ fn panic_frames(info: &std::panic::PanicHookInfo<'_>) -> Vec<Value> {
         }
     }
     if frames.is_empty() {
-        frames.push(json!({"function":"","file":site.file(),"line":site.line(),"column":site.column(),"in_app":true}));
+        frames.push(json!(StackFrame::new(
+            Some(String::new()),
+            Some(site_file.into()),
+            Some(site_line),
+            site_column.checked_sub(1),
+            true
+        )));
     }
     frames
 }
@@ -355,7 +381,7 @@ fn capture_panic(shared: &Shared, info: &std::panic::PanicHookInfo<'_>) -> Optio
         .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
         .unwrap_or("panic");
     let Value::Object(mut p) = json!({
-        "$error_type":"panic","$error_message":message,"$handled":false,"$fatal":true,
+        "$mechanism":"exception","$error_type":"panic","$error_message":message,"$handled":false,"$fatal":true,
         "$frames":frames,"$trail":trail,"$repeats":0,
         "$environment":opts.environment.as_deref().unwrap_or("production")
     }) else {
@@ -433,7 +459,7 @@ pub(super) fn build_report(
             .collect();
         cut(&mut message, 8192);
         let Value::Object(mut p) = json!({
-            "$error_type":name,"$error_message":message,"$handled":handled,"$fatal":!handled,
+            "$mechanism":"exception","$error_type":name,"$error_message":message,"$handled":handled,"$fatal":!handled,
             "$frames":frames,"$trail":trail,"$repeats":0,
             "$environment":opts.environment.as_deref().unwrap_or("production")
         }) else {

@@ -68,11 +68,20 @@ fn capture_sites() {
     )
     .unwrap();
     let err = std::io::Error::other("oops");
-    c.capture_error(Some("a".into()), &err, Properties::new());
+    #[track_caller]
+    fn capture(c: &ServerClient, err: &std::io::Error) -> u32 {
+        c.capture_error(Some("a".into()), err, Properties::new());
+        std::panic::Location::caller().column()
+    }
+    let line = line!() + 1;
+    let column = capture(&c, &err);
     c.context("b", Properties::new())
         .capture_error(&err, Properties::new());
     let state = c.shared().state.lock().unwrap();
     let p = &state.queue.pending;
+    assert_eq!(p[0].props["$frames"][0]["line"], line);
+    assert_eq!(p[0].props["$frames"][0]["column"], column - 1);
+    assert_eq!(p[0].props["$mechanism"], "exception");
     assert_eq!(p[0].props["$trail"], serde_json::json!([]));
     assert_ne!(
         p[0].props["$frames"][0]["line"],
@@ -255,6 +264,7 @@ fn assert_server_panic(c: &ServerClient) {
             serde_json::from_reader(flate2::read::GzDecoder::new(&b.bytes[..])).unwrap();
         body["events"].as_array().unwrap().iter().any(|e| {
             e["distinct_id"] == "$server"
+                && e["props"]["$mechanism"] == "exception"
                 && e["props"]["$handled"] == false
                 && e["props"]["$error_message"] == "test"
         })
