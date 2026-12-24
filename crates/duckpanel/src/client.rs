@@ -3,6 +3,18 @@ use crate::{
     wire::Event,
 };
 use serde_json::{Map, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum PerformanceKind {
+    AppStart,
+    ScreenLoad,
+    WebVitals,
+    Hangs,
+    Frames,
+    Network,
+}
 use std::{
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, Weak},
@@ -197,6 +209,8 @@ struct Journal {
     identity: Option<String>,
 }
 struct Shared {
+    opted_out: AtomicBool,
+    sampled: bool,
     clock: MonotonicClock,
     seq: std::sync::atomic::AtomicU64,
     journal: Mutex<Journal>,
@@ -242,6 +256,18 @@ impl Client {
     pub fn new(key: &str, mut options: Options) -> Option<Self> {
         options.resolve_endpoint()?;
         options.normalize();
+        let rate = options.performance_sample_rate;
+        if !(0.0..=1.0).contains(&rate) {
+            let value = if rate.is_finite() {
+                rate.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            (options.logger)(&format!(
+                "duckpanel: performance_sample_rate out of range; using {value}"
+            ));
+            options.performance_sample_rate = value;
+        }
         let ttl = options.lifetime(options.ttl.as_ref(), now());
         let store = Store::open(options.storage_directory.clone(), key).ok();
         let mut queue = match store.as_ref().map(|s| s.load(options.logger.as_ref())) {
@@ -270,6 +296,8 @@ impl Client {
             Arc::new(move || start.elapsed().as_secs_f64() * 1000.0)
         });
         let shared = Arc::new(Shared {
+            opted_out: AtomicBool::new(opted_out),
+            sampled: queue.sample < options.performance_sample_rate,
             clock,
             seq: std::sync::atomic::AtomicU64::new(queue.journal_seq),
             journal: Mutex::new(Journal {
@@ -321,6 +349,22 @@ impl Client {
             .distinct_id
             .clone()
     }
+    #[doc(hidden)]
+    pub fn measures(&self, kind: PerformanceKind) -> bool {
+        let shared = self.shared();
+        if shared.opted_out.load(Ordering::Relaxed) {
+            return false;
+        }
+        let switches = &shared.options.performance;
+        match kind {
+            PerformanceKind::AppStart => switches.app_start,
+            PerformanceKind::ScreenLoad => switches.screen_load && shared.sampled,
+            PerformanceKind::WebVitals => switches.web_vitals,
+            PerformanceKind::Hangs => switches.hangs,
+            PerformanceKind::Frames => switches.frames && shared.sampled,
+            PerformanceKind::Network => switches.network && shared.sampled,
+        }
+    }
     pub fn has_opted_out(&self) -> bool {
         self.shared().state.lock().unwrap().opted_out
     }
@@ -355,6 +399,7 @@ impl Client {
             Snapshot::Immediate,
             |s| {
                 s.opted_out = out;
+                self.shared().opted_out.store(out, Ordering::Relaxed);
                 s.queue.consent_out = Some(out);
                 s.trail.clear();
                 s.trail_epoch = s.trail_epoch.wrapping_add(1);

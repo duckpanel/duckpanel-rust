@@ -8,26 +8,25 @@ struct Probe {
 }
 impl Probe {
     fn client(&self) -> Client {
+        Client::new("k", self.options()).unwrap()
+    }
+    fn options(&self) -> Options {
         let clock = self.clock.clone();
         let warnings = self.warnings.clone();
-        Client::new(
-            "k",
-            Options {
-                endpoint: "http://127.0.0.1:0".into(),
-                storage_directory: Some(
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../target")
-                        .join(Uuid::new_v4().to_string()),
-                ),
-                ttl: Some(json!({"days":7})),
-                app_version: Some("4".into()),
-                flush_interval: Duration::from_secs(600),
-                monotonic_clock: Some(Arc::new(move || *clock.lock().unwrap())),
-                logger: Arc::new(move |line| warnings.lock().unwrap().push(line.into())),
-                ..Default::default()
-            },
-        )
-        .unwrap()
+        Options {
+            endpoint: "http://127.0.0.1:0".into(),
+            storage_directory: Some(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target")
+                    .join(Uuid::new_v4().to_string()),
+            ),
+            ttl: Some(json!({"days":7})),
+            app_version: Some("4".into()),
+            flush_interval: Duration::from_secs(600),
+            monotonic_clock: Some(Arc::new(move || *clock.lock().unwrap())),
+            logger: Arc::new(move |line| warnings.lock().unwrap().push(line.into())),
+            ..Default::default()
+        }
     }
     fn advance(&self, ms: f64) {
         *self.clock.lock().unwrap() += ms;
@@ -170,4 +169,134 @@ fn timer_consent_and_reset() {
     c.time_end("a", Properties::new());
     assert_eq!(pending(&c).len(), 1);
     p.warnings(0);
+}
+
+fn measurements(c: &Client) -> [bool; 6] {
+    use crate::PerformanceKind::*;
+    [AppStart, Hangs, WebVitals, ScreenLoad, Frames, Network].map(|kind| c.measures(kind))
+}
+
+#[test]
+fn switches_and_rates() {
+    let p = Probe::default();
+    assert_eq!(measurements(&p.client()), [true; 6]);
+    let c = Client::new(
+        "k",
+        Options {
+            performance: PerformanceOptions {
+                frames: false,
+                ..Default::default()
+            },
+            ..p.options()
+        },
+    )
+    .unwrap();
+    assert_eq!(measurements(&c), [true, true, true, true, false, true]);
+    c.opt_out();
+    assert_eq!(measurements(&c), [false; 6]);
+    c.opt_in();
+    assert_eq!(measurements(&c), [true, true, true, true, false, true]);
+    p.warnings(0);
+    for (rate, expected) in [
+        (0., 0.),
+        (1., 1.),
+        (1.5, 1.),
+        (-1., 0.),
+        (f64::NAN, 1.),
+        (f64::INFINITY, 1.),
+    ] {
+        let c = Client::new(
+            "k",
+            Options {
+                performance_sample_rate: rate,
+                ..p.options()
+            },
+        )
+        .unwrap();
+        let sampled = expected == 1.;
+        assert_eq!(
+            measurements(&c),
+            [true, true, true, sampled, sampled, sampled]
+        );
+        if rate != expected {
+            assert!(
+                p.warnings
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|w| w.contains("performance_sample_rate"))
+            );
+            p.warnings(1);
+        } else {
+            p.warnings(0);
+        }
+    }
+}
+
+#[test]
+fn stored_sample_survives_consent_and_reset() {
+    let p = Probe::default();
+    let mut options = p.options();
+    let path = options
+        .storage_directory
+        .as_ref()
+        .unwrap()
+        .join("a430d84680aabd0b.json");
+    let read = || {
+        serde_json::from_slice::<Queue>(&std::fs::read(&path).unwrap())
+            .unwrap()
+            .sample
+    };
+    let c = Client::new("hello", options.clone()).unwrap();
+    let draw = read();
+    assert!((0.0..1.0).contains(&draw));
+    c.reset();
+    assert_eq!(read(), draw);
+    drop(c);
+    options.performance_sample_rate = draw;
+    let c = Client::new("hello", options.clone()).unwrap();
+    assert_eq!(read(), draw);
+    assert!(!c.measures(PerformanceKind::Network));
+    c.opt_out();
+    assert_eq!(read(), draw);
+    drop(c);
+    let c = Client::new("hello", options).unwrap();
+    assert_eq!(measurements(&c), [false; 6]);
+    assert_eq!(read(), draw);
+    p.warnings(0);
+}
+
+#[test]
+fn missing_or_invalid_sample_preserves_queue() {
+    let p = Probe::default();
+    let options = p.options();
+    let path = options
+        .storage_directory
+        .as_ref()
+        .unwrap()
+        .join("a430d84680aabd0b.json");
+    let c = Client::new("hello", options.clone()).unwrap();
+    c.track("kept", Properties::new(), None);
+    let mut state = json!(c.shared().state.lock().unwrap().queue);
+    c.opt_out();
+    drop(c);
+    for value in [
+        None,
+        Some(json!("x")),
+        Some(json!(2)),
+        Some(json!(1)),
+        Some(json!(-0.1)),
+    ] {
+        state.as_object_mut().unwrap().remove("sample");
+        if let Some(v) = value {
+            state["sample"] = v;
+        }
+        std::fs::write(&path, state.to_string()).unwrap();
+        let c = Client::new("hello", options.clone()).unwrap();
+        assert_eq!(c.shared().state.lock().unwrap().queue.len(), 1);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!((0.0..1.0).contains(&saved["sample"].as_f64().unwrap()));
+        p.warnings(0);
+        c.opt_out();
+    }
 }

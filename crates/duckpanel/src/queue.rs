@@ -36,8 +36,27 @@ pub struct Batch {
     #[serde(skip, default = "Instant::now")]
     pub due: Instant,
 }
+fn draw_sample() -> f64 {
+    // The low 53 bits exclude the UUID version and variant.
+    const SCALE: u128 = 1 << 53;
+    (Uuid::new_v4().as_u128() % SCALE) as f64 / SCALE as f64
+}
+
+fn load_sample<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    // Parse the original decimal so the draw round-trips exactly.
+    let raw = <&serde_json::value::RawValue>::deserialize(d)?;
+    Ok(raw
+        .get()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| (0.0..1.0).contains(v))
+        .unwrap_or_else(draw_sample))
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Queue {
+    #[serde(default = "draw_sample", deserialize_with = "load_sample")]
+    pub sample: f64,
     #[serde(default)]
     pub journal_seq: u64,
     pub distinct_id: String,
@@ -55,6 +74,7 @@ impl Default for Queue {
     fn default() -> Self {
         let id = Uuid::new_v4().to_string();
         Self {
+            sample: draw_sample(),
             distinct_id: id.clone(),
             anon_id: id,
             ..Self::empty()
@@ -64,6 +84,7 @@ impl Default for Queue {
 impl Queue {
     pub fn empty() -> Self {
         Self {
+            sample: 0.0,
             journal_seq: 0,
             distinct_id: String::new(),
             anon_id: String::new(),

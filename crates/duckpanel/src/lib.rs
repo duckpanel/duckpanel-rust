@@ -11,6 +11,8 @@ mod tests {
 }
 
 mod client;
+#[doc(hidden)]
+pub use client::PerformanceKind;
 #[cfg(test)]
 mod contract_tests;
 #[cfg(test)]
