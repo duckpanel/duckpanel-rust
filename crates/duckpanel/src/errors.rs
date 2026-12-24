@@ -216,16 +216,28 @@ impl Client {
     ) {
         let shared = self.shared();
         let opts = &shared.options;
-        let (trail, epoch) = {
+        let (trail, screen, epoch) = {
             let state = shared.state.lock().unwrap();
             if state.opted_out {
                 return;
             }
-            (state.trail.clone(), state.trail_epoch)
+            let screen = shared
+                .perf
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .screen
+                .clone();
+            (state.trail.clone(), screen, state.trail_epoch)
         };
-        let Some((mut p, key)) =
-            build_report(opts, name, format_message, frames, context, trail, true)
-        else {
+        let Some((mut p, key)) = build_report(
+            opts,
+            name,
+            format_message,
+            frames,
+            context,
+            (trail, screen),
+            true,
+        ) else {
             return;
         };
         let state = shared.state.lock().unwrap();
@@ -390,6 +402,14 @@ fn capture_panic(shared: &Shared, info: &std::panic::PanicHookInfo<'_>) -> Optio
     if let Some(r) = opts.release.as_ref().filter(|s| !s.is_empty()) {
         p.insert("$release".into(), json!(r));
     }
+    if let Some(screen) = shared
+        .perf
+        .try_lock()
+        .ok()
+        .and_then(|perf| perf.screen.clone())
+    {
+        p.insert("$screen_name".into(), Value::String(screen));
+    }
     normalize(&mut p)?;
     trim(&mut p);
     if let Some(hook) = opts.before_send.clone() {
@@ -444,7 +464,7 @@ pub(super) fn build_report(
     format_message: impl FnOnce() -> String,
     frames: Vec<StackFrame>,
     context: Properties,
-    trail: std::collections::VecDeque<Value>,
+    (trail, screen): (std::collections::VecDeque<Value>, Option<String>),
     handled: bool,
 ) -> Option<(Properties, String)> {
     if CAPTURING.with(|v| v.replace(true)) {
@@ -467,6 +487,9 @@ pub(super) fn build_report(
         };
         if let Some(r) = opts.release.as_ref().filter(|s| !s.is_empty()) {
             p.insert("$release".into(), json!(r));
+        }
+        if let Some(screen) = screen {
+            p.insert("$screen_name".into(), Value::String(screen));
         }
         if !context.is_empty() {
             p.insert("$context".into(), Value::Object(context));

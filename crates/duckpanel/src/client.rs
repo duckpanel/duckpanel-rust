@@ -144,6 +144,20 @@ struct State {
     stopped: bool,
     save_failed: bool,
 }
+impl State {
+    fn push_crumb(&mut self, crumb: Value) {
+        self.trail.push_back(crumb);
+        if self.trail.len() > 100 {
+            self.trail.pop_front();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Perf {
+    screen: Option<String>,
+}
+
 struct Journal {
     fatal: std::collections::VecDeque<Event>,
     limiter: errors::Limiter,
@@ -154,6 +168,7 @@ struct Shared {
     journal: Mutex<Journal>,
     auto: Properties,
     state: Mutex<State>,
+    perf: Mutex<Perf>,
     changed: Condvar,
     options: Options,
     ttl: Option<Ttl>,
@@ -224,6 +239,7 @@ impl Client {
                 identity: (!opted_out).then(|| queue.distinct_id.clone()),
             }),
             auto: auto::properties(options.app_version.as_deref()),
+            perf: Mutex::default(),
             state: Mutex::new(State {
                 session: Session::new(now()),
                 trail_epoch: 0,
@@ -325,6 +341,27 @@ impl Client {
             },
         )
     }
+    /// Sets the current screen. Names are sent as given, up to 200 characters.
+    /// Keep IDs out of names. For path-based routes, use [crate::route_name].
+    pub fn screen(&self, name: &str) {
+        let shared = self.shared();
+        if name.is_empty() {
+            (shared.options.logger)("duckpanel: empty screen name, ignored");
+            return;
+        }
+        let name = if let Some((end, _)) = name.char_indices().nth(200) {
+            (shared.options.logger)("duckpanel: screen name truncated to 200 characters");
+            &name[..end]
+        } else {
+            name
+        };
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        shared.perf.lock().unwrap_or_else(|e| e.into_inner()).screen = Some(name.to_owned());
+        if !state.opted_out {
+            state.push_crumb(serde_json::json!({"t":now(),"kind":"screen","message":name}));
+        }
+    }
+
     pub fn register(&self, props: Properties) {
         self.active(Snapshot::Immediate, |s| {
             s.queue.registered.extend(props);
@@ -420,10 +457,7 @@ impl Client {
         let mut crumb = serde_json::json!({"t":time,"kind":"event","message":event});
         crumb["data"] = Value::Object(caller);
         errors::fit_crumb(&mut crumb);
-        state.trail.push_back(crumb);
-        if state.trail.len() > 100 {
-            state.trail.pop_front();
-        }
+        state.push_crumb(crumb);
         let per_call = ttl
             .filter(|_| !event.starts_with('$'))
             .map(|v| Ttl::validate(&v, time))

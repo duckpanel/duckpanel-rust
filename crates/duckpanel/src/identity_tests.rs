@@ -233,6 +233,7 @@ fn manual_error_hook_before_limit() {
             environment: Some("development".into()),
             before_send: Some(Arc::new(|mut r| {
                 assert_eq!(r["$mechanism"], "exception");
+                assert_eq!(r["$screen_name"], "Cart");
                 if r["$context"]["drop"] == true {
                     return None;
                 }
@@ -244,6 +245,7 @@ fn manual_error_hook_before_limit() {
     )
     .unwrap();
     c.track("step", Properties::new(), None);
+    c.screen("Cart");
     for i in 0..12 {
         c.capture_error(
             &std::io::Error::other(i.to_string()),
@@ -402,7 +404,7 @@ fn runtime_exit_and_panic() {
             );
             fs::write(&trace, serde_json::to_vec(&data).unwrap()).unwrap();
         }));
-        let _client = init(
+        let client = init(
             "key",
             Options {
                 storage_directory: Some(dir),
@@ -414,6 +416,7 @@ fn runtime_exit_and_panic() {
         if std::env::var_os("DUCKPANEL_REQUEST_EXIT").is_some() {
             std::process::exit(0);
         }
+        client.screen("Checkout");
         assert!(std::panic::catch_unwind(fail).is_err());
         return;
     }
@@ -439,6 +442,7 @@ fn runtime_exit_and_panic() {
                 serde_json::from_slice(&fs::read(dir.join("trace")).unwrap()).unwrap();
             let p = &queue.pending[0].props;
             assert_eq!(p["$mechanism"], "exception");
+            assert_eq!(p["$screen_name"], "Checkout");
             let top = &p["$frames"][0];
             assert_eq!(top, &errors::parse_frames(&trace, &file, line, column)[0]);
             assert_eq!(p["$error_message"], line.to_string());
@@ -452,4 +456,67 @@ fn runtime_exit_and_panic() {
         }
         fs::remove_dir_all(dir).unwrap();
     }
+}
+
+fn report(c: &Client) -> Properties {
+    c.capture_error(&std::io::Error::other("bad"), Properties::new());
+    snapshot(c).0.pop().unwrap().props
+}
+
+#[test]
+fn screen_reports_and_crumbs() {
+    let c = Client::new("k", options()).unwrap();
+    assert!(!report(&c).contains_key("$screen_name"));
+    c.track("step", Properties::new(), None);
+    for name in [
+        "Order 8841".to_owned(),
+        crate::route_name("/orders/8841?tab=2"),
+    ] {
+        c.screen(&name);
+        let p = report(&c);
+        assert_eq!(p["$screen_name"], name);
+        let trail = p["$trail"].as_array().unwrap();
+        assert_eq!(trail[0]["kind"], "event");
+        let crumb = trail.last().unwrap();
+        assert!(crumb["t"].is_i64());
+        assert_eq!(
+            crumb,
+            &json!({"t":crumb["t"],"kind":"screen","message":name})
+        );
+    }
+}
+
+#[test]
+fn screen_limits() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let mut o = options();
+    o.logger = Arc::new(move |s| sink.lock().unwrap().push(s.to_owned()));
+    let c = Client::new("k", o).unwrap();
+    c.screen(&"x".repeat(300));
+    assert_eq!(report(&c)["$screen_name"], "x".repeat(200));
+    assert_eq!(lines.lock().unwrap().len(), 1);
+    let ducks = "🦆".repeat(200);
+    c.screen(&ducks);
+    assert_eq!(report(&c)["$screen_name"], ducks);
+    assert_eq!(lines.lock().unwrap().len(), 1);
+    c.screen("");
+    assert_eq!(report(&c)["$screen_name"], ducks);
+    assert_eq!(lines.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn screen_survives_identity_and_consent_changes() {
+    let c = Client::new("k", options()).unwrap();
+    c.screen("Cart");
+    c.reset();
+    assert_eq!(report(&c)["$screen_name"], "Cart");
+    c.opt_out();
+    c.opt_in();
+    assert_eq!(report(&c)["$screen_name"], "Cart");
+    c.opt_out();
+    c.screen("Orders");
+    assert!(snapshot(&c).1.is_empty());
+    c.opt_in();
+    assert_eq!(report(&c)["$screen_name"], "Orders");
 }

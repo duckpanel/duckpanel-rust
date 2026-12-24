@@ -15,6 +15,8 @@ mod client;
 mod contract_tests;
 #[cfg(test)]
 mod delivery_tests;
+mod naming;
+pub use naming::route_name;
 mod queue;
 mod storage;
 mod transport;
