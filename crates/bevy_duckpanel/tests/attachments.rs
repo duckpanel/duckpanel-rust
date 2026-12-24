@@ -79,6 +79,15 @@ fn serve(listener: TcpListener, delivered: mpsc::Sender<()>) -> Vec<Value> {
 }
 
 fn run(capture_errors: bool, shots: bool, exercise: impl FnOnce(&mut App)) -> Vec<Value> {
+    run_with_writer(capture_errors, shots, None, exercise)
+}
+
+fn run_with_writer(
+    capture_errors: bool,
+    shots: bool,
+    before_attachment: Option<duckpanel::BeforeAttachment>,
+    exercise: impl FnOnce(&mut App),
+) -> Vec<Value> {
     static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     CALLS.store(0, Relaxed);
@@ -92,6 +101,7 @@ fn run(capture_errors: bool, shots: bool, exercise: impl FnOnce(&mut App)) -> Ve
         addr.port()
     ));
     let mut writer = LogWriter::new();
+    writer.write_all(b"before build").unwrap();
     let mut app = App::new();
     app.add_plugins(DuckpanelPlugin {
         key: "test".into(),
@@ -101,6 +111,7 @@ fn run(capture_errors: bool, shots: bool, exercise: impl FnOnce(&mut App)) -> Ve
             capture_errors,
             attach_screenshot: shots,
             attach_logs: true,
+            before_attachment,
             log_writer: Some(writer.clone()),
             flush_at: 1,
             monotonic_clock: Some(Arc::new(|| 0.)),
@@ -279,4 +290,24 @@ fn second_app_keeps_its_own_handler() {
     assert!(unchanged);
     assert_eq!(SECOND.load(Relaxed), 1);
     assert!(reports.is_empty());
+}
+
+#[test]
+fn device_log_binds_at_build() {
+    let (tx, rx) = mpsc::channel();
+    let reports = run_with_writer(
+        true,
+        false,
+        Some(Arc::new(move |info| {
+            tx.send(info.lines.clone()).unwrap();
+            true
+        })),
+        |app| {
+            app.add_systems(Update, fail);
+            app.update();
+        },
+    );
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["$attachments"][0]["kind"], "log");
+    assert_eq!(rx.try_recv().unwrap().unwrap(), ["loading"]);
 }

@@ -356,3 +356,95 @@ fn request_times_rust_http_calls() {
     assert_eq!(props["$failed"], 1);
     assert_eq!(props["$buckets"][2], 1);
 }
+
+#[test]
+fn device_logs_and_unavailable_screenshots() {
+    use std::{
+        io::{Read, Write},
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
+    for attach_logs in [true, false] {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let storage = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let (tx, warnings) = mpsc::channel();
+        let mut writer = duckpanel::LogWriter::new();
+        writer.write_all(b"before setup").unwrap();
+        let options = duckpanel::Options {
+            endpoint: format!("http://{}/", server.server_addr()),
+            storage_directory: Some(storage.path().into()),
+            attach_on: duckpanel::AttachOn::All,
+            attach_logs,
+            attach_screenshot: true,
+            log_writer: Some(writer.clone()),
+            monotonic_clock: Some(Arc::new(|| 0.)),
+            logger: Arc::new(move |line| {
+                if line == "duckpanel: screenshots are not available here" {
+                    tx.send(()).unwrap();
+                }
+            }),
+            ..Default::default()
+        };
+        let mut context = mock_context(noop_assets());
+        for command in ["capture_error", "opt_out", "opt_in", "flush"] {
+            context.runtime_authority_mut().__allow_command(
+                format!("plugin:duckpanel|{command}"),
+                tauri::utils::acl::ExecutionContext::Local,
+            );
+        }
+        let app = mock_builder()
+            .plugin(tauri_plugin_duckpanel::init("test", options))
+            .build(context)
+            .unwrap();
+        let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let invoke = |cmd| call(&view, cmd, json!({}));
+        assert!(warnings.try_recv().is_err());
+        writer.write_all(b"first\nsecond\n").unwrap();
+        for expect_log in [attach_logs, false] {
+            invoke("capture_error");
+            std::thread::scope(|scope| {
+                let receiver = scope.spawn(|| {
+                    let receive = || {
+                        server
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap()
+                            .unwrap()
+                    };
+                    let mut request = receive();
+                    let batch: Value =
+                        serde_json::from_reader(flate2::read::GzDecoder::new(request.as_reader()))
+                            .unwrap();
+                    let props = &batch["events"][0]["props"];
+                    assert_eq!(batch["events"][0]["event"], "$error");
+                    if !expect_log {
+                        request.respond(tiny_http::Response::empty(200)).unwrap();
+                        assert!(props.get("$attachments").is_none());
+                        return;
+                    }
+                    let list = props["$attachments"].as_array().unwrap();
+                    assert_eq!(list.len(), 1);
+                    assert_eq!(list[0]["kind"], "log");
+                    let reply = json!({"attachments":[{"id":list[0]["id"],"token":"test"}]});
+                    request
+                        .respond(tiny_http::Response::from_string(reply.to_string()))
+                        .unwrap();
+                    let mut upload = receive();
+                    assert_eq!(upload.method(), &tiny_http::Method::Put);
+                    let mut text = String::new();
+                    flate2::read::GzDecoder::new(upload.as_reader())
+                        .read_to_string(&mut text)
+                        .unwrap();
+                    upload.respond(tiny_http::Response::empty(200)).unwrap();
+                    assert_eq!(text, "first\nsecond");
+                });
+                assert!(invoke("flush").deserialize::<bool>().unwrap());
+                receiver.join().unwrap();
+            });
+            invoke("opt_out");
+            invoke("opt_in");
+        }
+        assert_eq!(warnings.try_iter().count(), 1);
+    }
+}
