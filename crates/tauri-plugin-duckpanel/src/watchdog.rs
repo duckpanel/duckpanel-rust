@@ -6,21 +6,44 @@ pub fn start<R: Runtime>(
     app: &AppHandle<R>,
     client: &Client,
     threshold: Duration,
+    hang_error: Duration,
     hangs: bool,
 ) -> Option<thread::JoinHandle<()>> {
     if !hangs {
         return None;
     }
     // Match the minimum applied by Client::new.
-    let tolerance_ms = threshold.max(Duration::from_millis(250)).as_secs_f64() * 500.;
+    let threshold = threshold.max(Duration::from_millis(250));
+    let tolerance_ms = threshold.as_secs_f64() * 500.;
+    let error_ms = hang_error.max(threshold).as_secs_f64() * 1000.;
     let app = app.clone();
     let client = client.clone();
     thread::Builder::new()
         .name("duckpanel-watchdog".into())
         .spawn(move || {
-            while cycle(&client, tolerance_ms, thread::sleep, |ping| {
-                app.run_on_main_thread(ping)
-            }) {}
+            let handle = if client.hang_errors_on() {
+                let (send, receive) = mpsc::channel();
+                if app
+                    .run_on_main_thread(move || {
+                        let _ = send.send(duckpanel::ThreadHandle::current());
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                let Ok(handle) = receive.recv() else { return };
+                Some(handle)
+            } else {
+                None
+            };
+            while cycle(
+                &client,
+                tolerance_ms,
+                error_ms,
+                || handle.as_ref().and_then(duckpanel::sample),
+                thread::sleep,
+                |ping| app.run_on_main_thread(ping),
+            ) {}
         })
         .ok()
 }
@@ -29,6 +52,8 @@ pub fn start<R: Runtime>(
 fn cycle(
     client: &Client,
     tolerance_ms: f64,
+    error_ms: f64,
+    sample: impl FnOnce() -> Option<duckpanel::NativeStack>,
     sleep: impl FnOnce(Duration),
     post: impl FnOnce(Box<dyn FnOnce() + Send>) -> tauri::Result<()>,
 ) -> bool {
@@ -41,14 +66,38 @@ fn cycle(
     {
         return true;
     }
-    let client = client.clone();
+    let clock = client.clone();
     let (done, wait) = mpsc::channel();
-    post(Box::new(move || {
-        client.record_hang(client.monotonic_ms() - posted);
-        let _ = done.send(());
+    if post(Box::new(move || {
+        let _ = done.send(clock.monotonic_ms() - posted);
     }))
-    .is_ok()
-        && wait.recv().is_ok()
+    .is_err()
+    {
+        return false;
+    }
+    let mut sampler = Some(sample);
+    let elapsed = loop {
+        match wait.recv_timeout(INTERVAL) {
+            Ok(ms) => break ms,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if client.monotonic_ms() - posted >= error_ms
+            && let Some(sample) = sampler.take()
+            && client.measures(PerformanceKind::Hangs)
+            && client.hang_errors_on()
+            && let Some(stack) = sample()
+        {
+            // The main thread may have resumed while we sampled it.
+            match wait.try_recv() {
+                Ok(ms) => break ms,
+                Err(mpsc::TryRecvError::Disconnected) => return false,
+                Err(mpsc::TryRecvError::Empty) => client.hang_stack(stack),
+            }
+        }
+    };
+    client.record_hang(elapsed);
+    true
 }
 
 #[cfg(test)]
@@ -64,6 +113,59 @@ mod tests {
     };
     use std::time::Duration;
     use tauri::test::{mock_builder, mock_context, noop_assets};
+
+    #[cfg(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn pending_ping_samples_once_only_for_enabled_long_hangs() {
+        for (enabled, delay, expected) in [(true, 700, 0), (false, 2500, 0), (true, 2500, 1)] {
+            let storage = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+            let clock = Arc::new(AtomicU64::new(0));
+            let now = clock.clone();
+            let client = Client::new(
+                "test",
+                duckpanel::Options {
+                    endpoint: "http://127.0.0.1:0".into(),
+                    storage_directory: Some(storage.path().into()),
+                    monotonic_clock: Some(Arc::new(move || now.load(Relaxed) as f64)),
+                    capture_errors: enabled,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(client.hang_errors_on(), enabled);
+            let mut samples = 0;
+            assert!(cycle(
+                &client,
+                250.,
+                2000.,
+                || {
+                    samples += 1;
+                    None
+                },
+                |_| {
+                    clock.store(100, Relaxed);
+                },
+                |ping| {
+                    clock.fetch_add(delay, Relaxed);
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(350));
+                        ping();
+                    });
+                    Ok(())
+                }
+            ));
+            assert_eq!(samples, expected);
+            let events = common::measurements(&client, &storage);
+            let hang = events
+                .iter()
+                .find(|event| event["event"] == "$hang")
+                .unwrap();
+            assert_eq!(hang["props"]["$duration_ms"], delay);
+        }
+    }
 
     #[test]
     fn ping_delay_excludes_sleep_and_respects_consent() {
@@ -84,6 +186,8 @@ mod tests {
             assert!(cycle(
                 &client,
                 250.,
+                2000.,
+                || None,
                 |duration| {
                     assert_eq!(duration, Duration::from_millis(100));
                     clock.store(sleep, Relaxed);
@@ -106,6 +210,8 @@ mod tests {
             assert!(cycle(
                 &client,
                 250.,
+                2000.,
+                || None,
                 |_| {},
                 |_| panic!("posted while opted out")
             ));
@@ -127,7 +233,16 @@ mod tests {
         };
         let hangs = options.performance.hangs;
         let client = duckpanel::Client::new("test", options).unwrap();
-        assert!(start(app.handle(), &client, Duration::from_millis(500), hangs).is_none());
+        assert!(
+            start(
+                app.handle(),
+                &client,
+                Duration::from_millis(500),
+                Duration::from_secs(2),
+                hangs
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -147,6 +262,15 @@ mod tests {
         let hangs = options.performance.hangs;
         let client = duckpanel::Client::new("test", options).unwrap();
         assert!(client.has_opted_out());
-        assert!(start(app.handle(), &client, Duration::from_millis(500), hangs).is_some());
+        assert!(
+            start(
+                app.handle(),
+                &client,
+                Duration::from_millis(500),
+                Duration::from_secs(2),
+                hangs
+            )
+            .is_some()
+        );
     }
 }

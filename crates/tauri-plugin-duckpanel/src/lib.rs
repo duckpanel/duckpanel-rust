@@ -63,11 +63,15 @@ pub fn init<R: Runtime>(key: &str, mut options: duckpanel::Options) -> TauriPlug
                 .app_version
                 .get_or_insert_with(|| app.package_info().version.to_string());
             options.sdk_name = Some("tauri");
+            if options.capture_errors && options.native_crashes.is_none() {
+                options.native_crashes = Some(true);
+            }
             let threshold = options.hang_threshold;
+            let hang_error = options.hang_error;
             let hangs = options.performance.hangs;
             if let Some(client) = duckpanel::Client::new(&key, options) {
                 app.manage(commands::Painted::default());
-                watchdog::start(app, &client, threshold, hangs);
+                watchdog::start(app, &client, threshold, hang_error, hangs);
                 app.manage(client);
             }
             Ok(())

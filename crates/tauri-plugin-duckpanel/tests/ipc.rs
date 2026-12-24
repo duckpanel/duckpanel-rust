@@ -468,3 +468,71 @@ fn device_logs_and_unavailable_screenshots() {
         assert_eq!(warnings.try_iter().count(), 1);
     }
 }
+
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod native {
+    use super::*;
+    use duckpanel::Options;
+    fn segv_handler() -> usize {
+        unsafe extern "C" {
+            fn sigaction(
+                signal: i32,
+                action: *const std::ffi::c_void,
+                old: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        // On the supported 64-bit ABIs the handler is the first word.
+        // Reserve aligned space for the entire action, including the signal mask.
+        let mut action = [0usize; 32];
+        // SAFETY: SIGSEGV is 11, null queries only, and action holds the result.
+        assert_eq!(
+            unsafe { sigaction(11, std::ptr::null(), action.as_mut_ptr().cast()) },
+            0
+        );
+        action[0]
+    }
+
+    #[test]
+    fn native_defaults() {
+        if let Ok(mode) = std::env::var("TAURI_HANDLER_CASE") {
+            let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+            let before = segv_handler();
+            let options = Options {
+                storage_directory: Some(dir.path().into()),
+                endpoint: "http://127.0.0.1:0".into(),
+                capture_errors: matches!(mode.as_str(), "default" | "disabled"),
+                native_crashes: match mode.as_str() {
+                    "enabled" => Some(true),
+                    "disabled" => Some(false),
+                    _ => None,
+                },
+                ..Default::default()
+            };
+            let _app = mock_builder()
+                .plugin(tauri_plugin_duckpanel::init("test", options))
+                .build(mock_context(noop_assets()))
+                .unwrap();
+            let after = segv_handler();
+            if mode == "default" || mode == "enabled" {
+                assert_ne!(after, 0);
+                assert_ne!(after, before)
+            } else {
+                assert_eq!(after, before)
+            }
+            return;
+        }
+        for mode in ["disabled", "off", "default", "enabled"] {
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "native::native_defaults"])
+                    .env("TAURI_HANDLER_CASE", mode)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+}
