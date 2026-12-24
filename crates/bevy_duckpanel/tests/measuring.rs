@@ -416,6 +416,15 @@ mod hangs {
         errors
     }
 
+    // Kills and reaps the child on drop, even if the test panics first.
+    struct Reap(std::process::Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     fn directory(case: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("../../target/hang-{case}-{}", std::process::id()))
@@ -492,11 +501,13 @@ mod hangs {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = directory("killed");
         fs::create_dir(&dir).unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "hangs::killed_hang"])
-            .env("BEVY_HANG_DIR", &dir)
-            .spawn()
-            .unwrap();
+        let child = Reap(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hangs::killed_hang"])
+                .env("BEVY_HANG_DIR", &dir)
+                .spawn()
+                .unwrap(),
+        );
         let start = Instant::now();
         let saved = loop {
             if fs::read_dir(&dir)
@@ -511,8 +522,7 @@ mod hangs {
             }
             thread::sleep(Duration::from_millis(50));
         };
-        child.kill().unwrap();
-        child.wait().unwrap();
+        drop(child);
         let next = app(&dir);
         next.world().resource::<Duckpanel>().start_flush();
         drop(next);
