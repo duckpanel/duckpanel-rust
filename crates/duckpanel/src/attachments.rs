@@ -200,20 +200,25 @@ fn log_info(
     })
 }
 impl Shared {
-    pub(super) fn compress_log(&self, mut info: AttachmentInfo) -> Option<Vec<u8>> {
+    pub(super) fn compress_log(&self, info: AttachmentInfo) -> Option<Vec<u8>> {
+        encode(self.review(info)?)
+    }
+    fn review(&self, mut info: AttachmentInfo) -> Option<AttachmentInfo> {
         if let Some(hook) = &self.options.before_attachment {
             match errors::guarded(|| hook(&mut info)) {
                 Some(true) => (),
                 Some(false) => return None,
                 None => {
-                    errors::guarded(|| {
-                        (self.options.logger)("duckpanel: before_attachment failed")
-                    });
+                    if !self.warned_review.swap(true, Ordering::Relaxed) {
+                        errors::guarded(|| {
+                            (self.options.logger)("duckpanel: before_attachment failed")
+                        });
+                    }
                     return None;
                 }
             }
         }
-        encode(info)
+        Some(info)
     }
 }
 fn encode(info: AttachmentInfo) -> Option<Vec<u8>> {
@@ -364,48 +369,64 @@ impl Shared {
         }
         Some(())
     }
-    pub(super) fn queue_with_log(
+    pub(super) fn queue_with_log<T>(
         &self,
         mut p: Properties,
         log: Option<Vec<u8>>,
-        queue: impl FnOnce(Properties) -> Result<(), &'static str>,
-    ) -> Result<(), &'static str> {
-        let Some(bytes) = log else { return queue(p) };
-        // The caller holds state through admission and enqueue. Release the
-        // attachment lock before journal I/O.
-        let fits = self.held.lock().is_ok_and(|held| {
-            held.len() < MAX_HELD
-                && held.values().map(|h| h.bytes.len()).sum::<usize>() + bytes.len() <= MAX_BYTES
-        });
-        if !fits {
-            return queue(p);
+        queue: impl FnOnce(Properties) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        let item =
+            log.and_then(|bytes| self.prepare_attachment(&mut p, bytes, "text/plain", "log"));
+        let result = queue(p)?;
+        if let Some((id, item)) = item {
+            self.held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, item);
         }
+        Ok(result)
+    }
+    // State serializes admission. Only retain bytes if the updated props fit.
+    fn prepare_attachment(
+        &self,
+        p: &mut Properties,
+        bytes: Vec<u8>,
+        content_type: &'static str,
+        kind: &str,
+    ) -> Option<(String, Held)> {
+        let held = self.held.lock().ok()?;
+        if held.len() >= MAX_HELD
+            || held.values().map(|h| h.bytes.len()).sum::<usize>() + bytes.len() > MAX_BYTES
+        {
+            return None;
+        }
+        drop(held);
         let id = Uuid::new_v4().to_string();
-        let previous = p.insert(
-            "$attachments".into(),
-            json!([{"id":id,"kind":"log","bytes":bytes.len()}]),
-        );
-        if p.len() > 255 || errors::size(&p) > errors::MAX {
+        let mut list = vec![json!({"id":id,"kind":kind,"bytes":bytes.len()})];
+        if kind == "screenshot" {
+            if let Some(Value::Array(log)) = p.get("$attachments") {
+                list.extend_from_slice(log);
+            }
+        }
+        let previous = p.insert("$attachments".into(), Value::Array(list));
+        if p.len() > 255 || errors::size(p) > errors::MAX {
             p.remove("$attachments");
             if let Some(value) = previous {
                 p.insert("$attachments".into(), value);
             }
-            return queue(p);
+            return None;
         }
-        let captured = SystemTime::now();
-        queue(p)?;
-        self.held.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        Some((
             id,
             Held {
                 bytes,
-                content_type: "text/plain",
-                captured,
+                content_type,
+                captured: SystemTime::now(),
                 file: None,
                 attempts: 0,
                 wanted: None,
             },
-        );
-        Ok(())
+        ))
     }
 }
 
@@ -513,5 +534,208 @@ impl Shared {
         assert_eq!(log.attempts, attempt);
         let (_, due) = log.wanted.as_mut().unwrap();
         std::mem::replace(due, Instant::now())
+    }
+}
+
+const IMAGE_LIMIT: usize = 307_200;
+
+/// An encoded JPEG, PNG or WebP image.
+#[doc(hidden)]
+pub struct Screenshot {
+    /// Encoded file contents.
+    pub bytes: Vec<u8>,
+    /// MIME type of the encoded file.
+    pub content_type: &'static str,
+}
+
+/// Retry an oversized image once at lower quality.
+#[doc(hidden)]
+pub fn fit_screenshot(mut encode: impl FnMut(u8) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    errors::guarded(|| {
+        let mut bytes = encode(0)?;
+        if bytes.len() > IMAGE_LIMIT {
+            bytes = encode(1)?;
+        }
+        (bytes.len() <= IMAGE_LIMIT).then_some(bytes)
+    })
+    .flatten()
+}
+
+pub(super) type Source = Arc<dyn Fn(ScreenshotRequest) + Send + Sync>;
+pub(super) struct Waiting {
+    pub(super) deadline: Instant,
+    pub(super) event: Event,
+    id: Uuid,
+}
+
+/// A single-use request that can be completed from any thread.
+#[doc(hidden)]
+pub struct ScreenshotRequest {
+    client: Weak<Handle>,
+    id: Uuid,
+    mask: bool,
+}
+impl ScreenshotRequest {
+    /// Whether the source must mask sensitive regions.
+    pub fn mask(&self) -> bool {
+        self.mask
+    }
+    /// Supply an image or decline. Late responses are ignored.
+    pub fn complete(self, shot: Option<Screenshot>) {
+        if let Some(handle) = self.client.upgrade() {
+            Client(handle).complete_picture(self.id, shot)
+        }
+    }
+}
+impl Client {
+    /// Install or remove the application's screenshot callback.
+    #[doc(hidden)]
+    pub fn set_screenshot_source(&self, source: Option<Source>) {
+        let old = std::mem::replace(
+            &mut *self
+                .shared()
+                .source
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            source,
+        );
+        drop(old);
+    }
+    /// Mark a view that forbids capture as visible or hidden.
+    #[doc(hidden)]
+    pub fn set_no_capture(&self, on: bool) {
+        self.shared().no_capture.store(on, Ordering::Release)
+    }
+    fn complete_picture(&self, id: Uuid, shot: Option<Screenshot>) {
+        let shared = self.shared();
+        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.waiting.as_ref().is_some_and(|w| w.id == id) {
+            self.update(state, Snapshot::Coalesce, |s| {
+                shared.finish_picture(s, shot);
+                Ok(())
+            });
+        }
+    }
+    pub(super) fn request_picture(&self, source: Source, id: Uuid) {
+        let request = ScreenshotRequest {
+            client: Arc::downgrade(&self.0),
+            id,
+            mask: self.shared().options.mask,
+        };
+        if errors::guarded(|| source(request)).is_none() {
+            self.complete_picture(id, None)
+        }
+    }
+}
+
+fn matches_screen(pattern: &str, name: &str) -> bool {
+    let Some((prefix, rest)) = pattern.split_once('*') else {
+        return pattern == name;
+    };
+    let Some(mut remaining) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    let mut parts = rest.split('*');
+    let suffix = parts.next_back().unwrap_or_default();
+    for part in parts {
+        let Some((_, tail)) = remaining.split_once(part) else {
+            return false;
+        };
+        remaining = tail;
+    }
+    remaining.ends_with(suffix)
+}
+impl Shared {
+    pub(super) fn picture_allowed(&self, state: &State, ms: f64) -> bool {
+        ms.is_finite()
+            && state.last_shot.is_none_or(|last| ms - last >= 2000.)
+            && state.waiting.is_none()
+            && !state.opted_out
+            && !self.no_capture.load(Ordering::Acquire)
+            && (self.options.no_screenshot_on.is_empty()
+                || self.perf.lock().is_ok_and(|perf| {
+                    perf.screen.as_deref().is_some_and(|name| {
+                        !self
+                            .options
+                            .no_screenshot_on
+                            .iter()
+                            .any(|pattern| matches_screen(pattern, name))
+                    })
+                }))
+            && self.held.lock().is_ok_and(|h| h.len() < MAX_HELD)
+    }
+    pub(super) fn picture_source(&self, p: &Properties) -> Option<(Source, f64)> {
+        let handled = p.get("$handled")?.as_bool()?;
+        if p.get("$mechanism")? != "exception"
+            || p.get("$fatal")? == true
+            || (handled && self.options.attach_on != AttachOn::All)
+        {
+            return None;
+        }
+        let Some(source) = self.source.lock().ok()?.clone() else {
+            if !self.warned_source.swap(true, Ordering::Relaxed) {
+                errors::guarded(|| {
+                    (self.options.logger)("duckpanel: screenshots are not available here")
+                });
+            }
+            return None;
+        };
+        let ms = errors::guarded(|| (self.clock)())?;
+        if !self.picture_allowed(&*self.state.lock().ok()?, ms) {
+            return None;
+        }
+        self.review(AttachmentInfo {
+            kind: AttachmentKind::Screenshot,
+            lines: None,
+            handled,
+            fatal: false,
+            screen_name: p
+                .get("$screen_name")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            error_type: p.get("$error_type")?.as_str()?.into(),
+        })?;
+        Some((source, errors::guarded(|| (self.clock)())?))
+    }
+    pub(super) fn wait_for_picture(&self, state: &mut State, event: Event, ms: f64) -> Uuid {
+        let id = Uuid::new_v4();
+        state.last_shot = Some(ms);
+        state.waiting = Some(Waiting {
+            id,
+            event,
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        id
+    }
+    pub(super) fn finish_picture(&self, state: &mut State, shot: Option<Screenshot>) {
+        let Some(mut w) = state.waiting.take() else {
+            return;
+        };
+        if let Some(shot) = shot.filter(|_| Instant::now() < w.deadline) {
+            self.attach_picture(&mut w.event.props, shot);
+        }
+        self.enqueue_error(state, w.event);
+    }
+    pub(super) fn enqueue_error(&self, state: &mut State, event: Event) {
+        let mut crumb = json!({"t":event.time,"kind":"event","message":"$error","data":{}});
+        errors::fit_crumb(&mut crumb);
+        state.push_crumb(crumb);
+        self.enqueue(state, event);
+    }
+    fn attach_picture(&self, p: &mut Properties, shot: Screenshot) {
+        let size = shot.bytes.len();
+        if !(1..=IMAGE_LIMIT).contains(&size)
+            || !matches!(shot.content_type, "image/png" | "image/webp" | "image/jpeg")
+        {
+            return;
+        }
+        if let Some((id, item)) =
+            self.prepare_attachment(p, shot.bytes, shot.content_type, "screenshot")
+        {
+            self.held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, item);
+        }
     }
 }

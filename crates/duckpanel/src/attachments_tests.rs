@@ -329,7 +329,7 @@ fn failed_queue_releases_log() {
         .shared()
         .queue_with_log(Properties::new(), Some(vec![1]), |p| {
             assert_eq!(p["$attachments"][0]["kind"], "log");
-            Err("queue failed")
+            Err::<(), _>("queue failed")
         });
     assert_eq!(result, Err("queue failed"));
     assert!(c.shared().held.lock().unwrap().is_empty());
@@ -577,6 +577,7 @@ fn panic_log_child() {
                 storage_directory: Some(std::env::var_os("LOG_DIR").unwrap().into()),
                 capture_errors: true,
                 attach_logs: mode != "off",
+                attach_screenshot: mode == "fatal",
                 before_attachment: Some(Arc::new(move |_| match review.as_str() {
                     "after_veto" => calls.fetch_add(1, Ordering::Relaxed) >= 10,
                     "panic" => panic!("review"),
@@ -587,6 +588,9 @@ fn panic_log_child() {
             },
         )
         .unwrap();
+        if mode == "fatal" {
+            c.set_screenshot_source(Some(Arc::new(|_| std::process::exit(43))));
+        }
         c.record_log("first\nsecond");
         if mode == "after_veto" {
             for i in 0..10 {
@@ -682,7 +686,10 @@ fn restart(mode: &str) {
             assert_eq!(event["props"]["$fatal"], true);
         }
         let p = event["props"].as_object().unwrap();
-        if matches!(mode, "upload" | "reset" | "opt_out" | "after_veto") {
+        if matches!(
+            mode,
+            "fatal" | "upload" | "reset" | "opt_out" | "after_veto"
+        ) {
             assert_eq!(log(&c, p), "first\nsecond");
             let id = p["$attachments"][0]["id"].as_str().unwrap();
             if mode == "reset" {
@@ -690,7 +697,7 @@ fn restart(mode: &str) {
             } else if mode == "opt_out" {
                 c.opt_out()
             }
-            let response = if mode == "after_veto" {
+            let response = if matches!(mode, "after_veto" | "fatal") {
                 "{}".to_owned()
             } else {
                 wanted(id)
@@ -947,4 +954,555 @@ fn restored_log_deleted_on_expiry() {
     answer(socket, 200, &wanted(&id));
     finished(&server, &c);
     assert!(!paths[0].exists());
+}
+
+fn shots() -> Options {
+    Options {
+        attach_screenshot: true,
+        ..identity_tests::options()
+    }
+}
+fn source(c: &Client, format: &'static str, size: usize, retry: Option<usize>, masking: bool) {
+    c.set_screenshot_source(Some(Arc::new(move |request| {
+        let image = if request.mask() && !masking {
+            None
+        } else {
+            fit_screenshot(|step| Some(vec![1; if step == 0 { size } else { retry? }])).map(
+                |bytes| Screenshot {
+                    bytes,
+                    content_type: format,
+                },
+            )
+        };
+        request.complete(image)
+    })));
+}
+fn camera(o: Options) -> Client {
+    let c = client(o);
+    source(&c, "image/png", 1000, None, true);
+    c
+}
+fn listed(p: &Properties, size: usize) -> String {
+    let list = &p["$attachments"];
+    let id = list[0]["id"].as_str().unwrap();
+    assert_eq!(Uuid::parse_str(id).unwrap().get_version_num(), 4);
+    assert_eq!(
+        list[0],
+        serde_json::json!({"id":id,"kind":"screenshot","bytes":size})
+    );
+    id.into()
+}
+fn absent(p: &Properties) {
+    assert!(!p.contains_key("$attachments"))
+}
+#[test]
+fn screenshot_default_off() {
+    absent(&report(&camera(identity_tests::options()), false, "off"))
+}
+#[test]
+fn screenshot_listed_synchronously() {
+    let c = camera(shots());
+    c.screen("Home");
+    let p = report(&c, false, "listed");
+    listed(&p, 1000);
+    assert_eq!(p["$attachments"].as_array().unwrap().len(), 1);
+}
+#[test]
+fn screenshot_eligibility() {
+    let clock = Arc::new(AtomicU32::new(0));
+    let t = clock.clone();
+    let c = camera(Options {
+        monotonic_clock: Some(Arc::new(move || t.load(Ordering::Relaxed) as f64)),
+        ..shots()
+    });
+    absent(&report(&c, true, "handled"));
+    listed(&report(&c, false, "first"), 1000);
+    absent(&report(&c, false, "second"));
+    clock.store(1999, Ordering::Relaxed);
+    absent(&report(&c, false, "third"));
+    clock.store(2000, Ordering::Relaxed);
+    listed(&report(&c, false, "fourth"), 1000);
+}
+#[test]
+fn screenshot_handled_all() {
+    listed(
+        &report(
+            &camera(Options {
+                attach_on: AttachOn::All,
+                ..shots()
+            }),
+            true,
+            "all",
+        ),
+        1000,
+    );
+}
+#[test]
+fn screenshot_pages() {
+    for (screen, allowed) in [
+        (None, false),
+        (Some("Checkout"), false),
+        (Some("checkout"), true),
+        (Some("Checkout2"), true),
+        (Some("/settings/profile"), false),
+        (Some("/settings/a/b"), false),
+        (Some("/settings/"), false),
+        (Some("/settings"), true),
+        (Some("Home"), true),
+    ] {
+        let c = camera(Options {
+            no_screenshot_on: vec!["Checkout".into(), "/settings/*".into()],
+            ..shots()
+        });
+        if let Some(name) = screen {
+            c.screen(name)
+        }
+        assert_eq!(
+            report(&c, false, "page").contains_key("$attachments"),
+            allowed,
+            "{screen:?}"
+        );
+    }
+}
+#[test]
+fn screenshot_marker() {
+    let c = camera(shots());
+    c.set_no_capture(true);
+    absent(&report(&c, false, "hidden"));
+    c.set_no_capture(false);
+    listed(&report(&c, false, "visible"), 1000);
+}
+#[test]
+fn screenshot_mask_unavailable() {
+    let c = client(shots());
+    source(&c, "image/png", 1000, None, false);
+    absent(&report(&c, false, "mask"));
+}
+#[test]
+fn screenshot_mask_disabled() {
+    let c = client(Options {
+        mask: false,
+        ..shots()
+    });
+    source(&c, "image/png", 1000, None, false);
+    listed(&report(&c, false, "mask"), 1000);
+}
+#[test]
+fn screenshot_mask_failure_keeps_log() {
+    let c = client(Options {
+        attach_logs: true,
+        ..shots()
+    });
+    source(&c, "image/png", 1000, None, false);
+    c.record_log("sample");
+    assert_eq!(log(&c, &report(&c, false, "mask")), "sample");
+}
+#[test]
+fn screenshot_veto() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let c = camera(Options {
+        before_attachment: Some(Arc::new(move |i| {
+            tx.send((
+                i.kind,
+                i.screen_name.clone(),
+                i.error_type.clone(),
+                i.handled,
+                i.fatal,
+                i.lines.clone(),
+            ))
+            .unwrap();
+            false
+        })),
+        ..shots()
+    });
+    c.screen("Home");
+    absent(&report(&c, false, "veto"));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        (
+            AttachmentKind::Screenshot,
+            Some("Home".into()),
+            "veto".into(),
+            false,
+            false,
+            None
+        )
+    );
+}
+#[test]
+fn screenshot_invalid_format() {
+    let c = client(shots());
+    source(&c, "image/gif", 1000, None, true);
+    absent(&report(&c, false, "bad"));
+}
+#[test]
+fn screenshot_too_large() {
+    let c = client(shots());
+    source(&c, "image/png", 409600, Some(358400), true);
+    absent(&report(&c, false, "large"));
+}
+fn capture(c: &Client) {
+    c.capture_unhandled_with("picture", "", vec![], Properties::new());
+}
+fn waiting(c: &Client) -> ScreenshotRequest {
+    let (tx, rx) = std::sync::mpsc::channel();
+    c.set_screenshot_source(Some(Arc::new(move |r| tx.send(r).unwrap())));
+    capture(c);
+    rx.try_recv().unwrap()
+}
+fn image() -> Option<Screenshot> {
+    Some(Screenshot {
+        content_type: "image/webp",
+        bytes: vec![1],
+    })
+}
+#[test]
+fn screenshot_cross_thread() {
+    let c = client(shots());
+    c.hold_worker(true);
+    let r = waiting(&c);
+    assert_eq!(c.shared().state.lock().unwrap().queue.len(), 0);
+    thread::spawn(move || r.complete(image())).join().unwrap();
+    listed(
+        &c.shared()
+            .state
+            .lock()
+            .unwrap()
+            .queue
+            .pending
+            .pop_back()
+            .unwrap()
+            .props,
+        1,
+    );
+    c.hold_worker(false);
+}
+#[test]
+fn screenshot_reset_waiting() {
+    let c = client(shots());
+    c.hold_worker(true);
+    let id = c.distinct_id();
+    let r = waiting(&c);
+    c.reset();
+    r.complete(image());
+    let e = c
+        .shared()
+        .state
+        .lock()
+        .unwrap()
+        .queue
+        .pending
+        .pop_back()
+        .unwrap();
+    assert_eq!(e.distinct_id, id);
+    absent(&e.props);
+    assert!(c.shared().held.lock().unwrap().is_empty());
+    c.hold_worker(false);
+}
+#[test]
+fn screenshot_opt_out_waiting() {
+    let c = client(Options {
+        attach_logs: true,
+        ..shots()
+    });
+    c.record_log("private");
+    let r = waiting(&c);
+    assert_eq!(c.shared().held.lock().unwrap().len(), 1);
+    c.opt_out();
+    r.complete(image());
+    assert_eq!(c.shared().state.lock().unwrap().queue.len(), 0);
+    assert!(c.shared().held.lock().unwrap().is_empty());
+}
+#[test]
+fn screenshot_panicking_source() {
+    let c = client(shots());
+    c.set_screenshot_source(Some(Arc::new(|_| panic!("source"))));
+    absent(&report(&c, false, "panic"));
+}
+#[test]
+fn screenshot_fatal_never_calls_source() {
+    restart("fatal")
+}
+#[test]
+fn screenshot_hang() {
+    let c = camera(shots());
+    c.hold_worker(true);
+    c.record_hang(2500.);
+    let e = c
+        .shared()
+        .state
+        .lock()
+        .unwrap()
+        .queue
+        .pending
+        .pop_back()
+        .unwrap();
+    assert_eq!(e.event, "$hang");
+    absent(&e.props);
+    assert!(c.shared().held.lock().unwrap().is_empty());
+    c.hold_worker(false);
+}
+fn batch(server: &Server) -> (TcpStream, Properties) {
+    let (socket, bytes) = server.request();
+    let body: Value = serde_json::from_reader(GzDecoder::new(bytes.as_slice())).unwrap();
+    assert_eq!(body["events"][0]["event"], "$error");
+    (
+        socket,
+        body["events"][0]["props"].as_object().unwrap().clone(),
+    )
+}
+#[test]
+fn screenshot_deadline() {
+    let mut server = Server::new();
+    server.options.attach_screenshot = true;
+    server.options.flush_at = 1;
+    let c = server.client();
+    let start = Instant::now();
+    let r = waiting(&c);
+    let (socket, p) = batch(&server);
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    absent(&p);
+    r.complete(image());
+    answer(socket, 200, "{}");
+    finished(&server, &c);
+}
+fn interrupt_wait(action: fn(&Client)) {
+    let mut server = Server::new();
+    server.options.attach_screenshot = true;
+    let c = server.client();
+    let r = waiting(&c);
+    let other = c.clone();
+    let task = thread::spawn(move || action(&other));
+    let (socket, p) = batch(&server);
+    absent(&p);
+    r.complete(image());
+    answer(socket, 200, "{}");
+    task.join().unwrap();
+    finished(&server, &c);
+}
+#[test]
+fn screenshot_flush_waiting() {
+    interrupt_wait(|c| assert!(c.flush()))
+}
+#[test]
+fn screenshot_background_waiting() {
+    interrupt_wait(Client::background)
+}
+fn picture_batch(logs: bool, retry: Option<usize>, want: bool) -> (Server, Client, String) {
+    let mut server = Server::new();
+    server.options.attach_screenshot = true;
+    server.options.attach_logs = logs;
+    server.options.flush_at = 1;
+    let c = server.client();
+    c.record_log("sample");
+    source(
+        &c,
+        "image/png",
+        if retry.is_some() { 409600 } else { 1000 },
+        retry,
+        true,
+    );
+    capture(&c);
+    let (socket, p) = batch(&server);
+    let id = listed(&p, retry.unwrap_or(1000));
+    if logs {
+        assert_eq!(p["$attachments"][1]["kind"], "log");
+    }
+    answer(socket, 200, &if want { wanted(&id) } else { "{}".into() });
+    (server, c, id)
+}
+fn png(server: &Server, id: &str, len: usize) -> TcpStream {
+    let (socket, bytes) = server.receive_type(
+        &format!("PUT /v1/attachments/{id}?key=a%26b "),
+        Some(&format!("t-{id}")),
+        "image/png",
+    );
+    assert_eq!(bytes, vec![1; len]);
+    socket
+}
+#[test]
+fn screenshot_unwanted() {
+    let (s, c, _) = picture_batch(false, None, false);
+    finished(&s, &c)
+}
+#[test]
+fn screenshot_wanted_only() {
+    let (s, c, id) = picture_batch(true, None, true);
+    answer(png(&s, &id, 1000), 200, "");
+    finished(&s, &c)
+}
+#[test]
+fn screenshot_reencoded() {
+    let (s, c, id) = picture_batch(false, Some(204800), true);
+    answer(png(&s, &id, 204800), 200, "");
+    finished(&s, &c)
+}
+#[test]
+fn screenshot_conflict() {
+    let (s, c, id) = picture_batch(false, None, true);
+    answer(png(&s, &id, 1000), 409, "");
+    finished(&s, &c)
+}
+#[test]
+fn screenshot_retry() {
+    let (s, c, id) = picture_batch(false, None, true);
+    let socket = png(&s, &id, 1000);
+    c.hold_worker(true);
+    let start = Instant::now();
+    answer(socket, 503, "");
+    assert!(c.shared().advance_upload(&id, 1) >= start + Duration::from_millis(800));
+    c.hold_worker(false);
+    answer(png(&s, &id, 1000), 200, "");
+    finished(&s, &c)
+}
+fn delete_picture(clear: fn(&Client)) {
+    let (s, c, id) = picture_batch(false, None, true);
+    let socket = png(&s, &id, 1000);
+    c.hold_worker(true);
+    drop(socket);
+    c.shared().advance_upload(&id, 1);
+    clear(&c);
+    c.hold_worker(false);
+    finished(&s, &c)
+}
+#[test]
+fn screenshot_reset_deletes() {
+    delete_picture(Client::reset)
+}
+#[test]
+fn screenshot_opt_out_deletes() {
+    delete_picture(Client::opt_out)
+}
+
+#[test]
+fn screenshot_close_waiting() {
+    let mut server = Server::new();
+    server.options.attach_screenshot = true;
+    let c = server.client();
+    let r = waiting(&c);
+    let task = thread::spawn(move || drop(c));
+    let (socket, p) = batch(&server);
+    absent(&p);
+    answer(socket, 200, "{}");
+    task.join().unwrap();
+    r.complete(image());
+}
+#[test]
+fn screenshot_missing_source_warns_once() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let c = client(Options {
+        logger: Arc::new(move |m| tx.send(m.to_owned()).unwrap()),
+        ..shots()
+    });
+    for _ in 0..2 {
+        absent(&report(&c, false, "missing"))
+    }
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        ["duckpanel: screenshots are not available here"]
+    );
+}
+#[test]
+fn screenshot_veto_panic_warns_once() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let c = camera(Options {
+        before_attachment: Some(Arc::new(|_| panic!("review"))),
+        logger: Arc::new(move |m| tx.send(m.to_owned()).unwrap()),
+        ..shots()
+    });
+    for _ in 0..2 {
+        absent(&report(&c, false, "panic"))
+    }
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        ["duckpanel: before_attachment failed"]
+    );
+}
+#[test]
+fn screenshot_declined_attempt_consumes_window() {
+    let c = client(Options {
+        monotonic_clock: Some(Arc::new(|| 0.)),
+        ..shots()
+    });
+    c.set_screenshot_source(Some(Arc::new(|r| r.complete(None))));
+    absent(&report(&c, false, "none"));
+    source(&c, "image/jpeg", 1, None, true);
+    absent(&report(&c, false, "next"));
+}
+#[test]
+fn screenshot_full_props_keep_log() {
+    let c = client(Options {
+        attach_logs: true,
+        ..shots()
+    });
+    c.record_log("line");
+    let mut p = report(&c, false, "full");
+    c.shared().state.lock().unwrap().trail.clear();
+    p.insert("pad".into(), "".into());
+    c.register(Properties::from_iter([(
+        "pad".into(),
+        "x".repeat(errors::MAX - errors::size(&p)).into(),
+    )]));
+    source(&c, "image/jpeg", 1, None, true);
+    let p = report(&c, false, "full");
+    assert_eq!(log(&c, &p), "line");
+    assert_eq!(c.shared().held.lock().unwrap().len(), 2);
+}
+#[test]
+fn screenshot_veto_switches_to_private_screen() {
+    let target = Arc::new(std::sync::OnceLock::<Weak<Handle>>::new());
+    let weak = target.clone();
+    let c = camera(Options {
+        no_screenshot_on: vec!["private".into()],
+        before_attachment: Some(Arc::new(move |_| {
+            Client(weak.get().unwrap().upgrade().unwrap()).screen("private");
+            true
+        })),
+        ..shots()
+    });
+    target.set(Arc::downgrade(&c.0)).unwrap();
+    c.screen("Home");
+    absent(&report(&c, false, "changed"));
+}
+
+#[test]
+fn screenshot_log_takes_last_slot() {
+    let c = client(Options {
+        attach_logs: true,
+        ..shots()
+    });
+    c.record_log("sample");
+    for i in 0..9 {
+        report(&c, false, &i.to_string());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    c.set_screenshot_source(Some(Arc::new(move |r| {
+        tx.send(()).unwrap();
+        r.complete(image())
+    })));
+    assert_eq!(log(&c, &report(&c, false, "last")), "sample");
+    assert!(rx.try_recv().is_err());
+    assert_eq!(c.shared().held.lock().unwrap().len(), 10);
+}
+#[test]
+fn screenshot_non_finite_clock() {
+    let c = camera(Options {
+        monotonic_clock: Some(Arc::new(|| f64::NAN)),
+        ..shots()
+    });
+    absent(&report(&c, false, "clock"));
+}
+#[test]
+fn screenshot_rejects_direct_oversize_or_empty() {
+    for size in [0, 307201] {
+        let c = client(shots());
+        c.set_screenshot_source(Some(Arc::new(move |r| {
+            r.complete(Some(Screenshot {
+                content_type: "image/jpeg",
+                bytes: vec![1; size],
+            }))
+        })));
+        absent(&report(&c, false, "size"));
+        assert!(c.shared().held.lock().unwrap().is_empty());
+    }
 }

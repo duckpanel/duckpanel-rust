@@ -275,24 +275,56 @@ impl Client {
                 return;
             }
         }
-        self.update(state, super::Snapshot::Coalesce, |s| {
-            s.session.touch(time);
-            let mut base = shared.auto.clone();
-            base.insert("$session_id".into(), s.session.id.clone().into());
-            base.extend(p);
-            let mut p = base;
-            trim(&mut p);
-            if size(&p) > MAX || p.len() > 255 {
-                return Err("duckpanel: error report too large; dropped");
+        state.session.touch(time);
+        let mut base = shared.auto.clone();
+        base.insert("$session_id".into(), state.session.id.clone().into());
+        base.extend(p);
+        let mut p = base;
+        trim(&mut p);
+        if size(&p) > MAX || p.len() > 255 {
+            drop(state);
+            (opts.logger)("duckpanel: error report too large; dropped");
+            return;
+        }
+        let mut merged = state.queue.registered.clone();
+        merged.extend(p.clone());
+        if merged.len() <= 255 && size(&merged) <= MAX {
+            p = merged;
+        }
+
+        let Ok(props) = shared.queue_with_log(p, log, Ok) else {
+            return;
+        };
+        let event = Event {
+            event: "$error".into(),
+            time,
+            props,
+            distinct_id: state.queue.distinct_id.clone(),
+            ttl_days: shared.ttl.map(|t| t.event_days(time)),
+            log_id: None,
+        };
+
+        if opts.attach_screenshot {
+            let attachment_epoch = shared.log_epoch.load(Ordering::Acquire);
+            drop(state);
+            let candidate = shared.picture_source(&event.props);
+            state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.opted_out || shared.log_epoch.load(Ordering::Acquire) != attachment_epoch {
+                return;
             }
-            let mut merged = s.queue.registered.clone();
-            merged.extend(p.clone());
-            if merged.len() <= 255 && size(&merged) <= MAX {
-                p = merged;
+            if let Some((source, ms)) =
+                candidate.filter(|(_, ms)| shared.picture_allowed(&state, *ms))
+            {
+                let id = shared.wait_for_picture(&mut state, event, ms);
+                shared.changed.notify_all();
+                drop(state);
+                self.request_picture(source, id);
+                return;
             }
-            shared.queue_with_log(p, log, |p| {
-                self.queue_event(s, "$error", p, Properties::new(), None, time)
-            })
+        }
+        self.update(state, Snapshot::Coalesce, |s| {
+            shared.enqueue_error(s, event);
+            Ok(())
         });
     }
 }

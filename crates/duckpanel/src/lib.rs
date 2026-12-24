@@ -12,7 +12,7 @@ mod tests {
 
 mod client;
 #[doc(hidden)]
-pub use client::{CallTimer, PerformanceKind};
+pub use client::{CallTimer, PerformanceKind, Screenshot, ScreenshotRequest, fit_screenshot};
 #[doc(hidden)]
 pub use naming::endpoint_name;
 #[cfg(test)]

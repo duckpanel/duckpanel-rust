@@ -205,6 +205,8 @@ enum Snapshot {
 }
 
 struct State {
+    waiting: Option<attachments::Waiting>,
+    last_shot: Option<f64>,
     watch_frames: bool,
     summary_deadline: Option<Instant>,
     timers: Vec<(String, f64)>,
@@ -251,11 +253,18 @@ fn summary_deadline(start: u64, now: f64) -> Instant {
 const NO_WINDOW: u64 = u64::MAX;
 #[path = "attachments.rs"]
 mod attachments;
-pub use attachments::{AttachOn, AttachmentInfo, AttachmentKind, BeforeAttachment, LogWriter};
+pub use attachments::{
+    AttachOn, AttachmentInfo, AttachmentKind, BeforeAttachment, LogWriter, Screenshot,
+    ScreenshotRequest, fit_screenshot,
+};
 
 struct Shared {
     logs: Mutex<std::collections::VecDeque<String>>,
     log_epoch: AtomicU64,
+    source: Mutex<Option<attachments::Source>>,
+    no_capture: AtomicBool,
+    warned_source: AtomicBool,
+    warned_review: AtomicBool,
     held: Mutex<std::collections::HashMap<String, attachments::Held>>,
     window_start: AtomicU64,
     frame_counts: [AtomicU32; 16],
@@ -395,6 +404,10 @@ impl Client {
             logs: Default::default(),
             log_epoch: AtomicU64::new(0),
             held: Mutex::new(held),
+            source: Mutex::default(),
+            no_capture: AtomicBool::default(),
+            warned_source: AtomicBool::default(),
+            warned_review: AtomicBool::default(),
             opted_out: AtomicBool::new(opted_out),
             sampled: queue.sample < options.performance_sample_rate,
             clock,
@@ -417,6 +430,8 @@ impl Client {
             frame_counts: Default::default(),
             perf: Mutex::default(),
             state: Mutex::new(State {
+                waiting: None,
+                last_shot: None,
                 watch_frames: false,
                 summary_deadline: None,
                 timers: Vec::new(),
@@ -724,6 +739,7 @@ impl Client {
                 s.trail.clear();
                 s.trail_epoch = s.trail_epoch.wrapping_add(1);
                 if out {
+                    s.waiting = None;
                     shared.clear_attachments();
                     s.timers.clear();
                     s.queue.clear_work();
@@ -738,6 +754,7 @@ impl Client {
             self.shared().state.lock().unwrap(),
             Snapshot::Immediate,
             |s| {
+                self.shared().finish_picture(s, None);
                 self.shared().clear_attachments();
                 s.queue.anon_id = Uuid::new_v4().to_string();
                 s.queue.distinct_id = s.queue.anon_id.clone();
@@ -983,7 +1000,6 @@ impl Shared {
         time: i64,
     ) -> Result<(), &'static str> {
         let shared = self;
-        let opts = &shared.options;
         let per_call = ttl
             .filter(|_| !event.starts_with('$'))
             .map(|v| Ttl::validate(&v, time))
@@ -1003,6 +1019,12 @@ impl Shared {
             distinct_id,
             ttl_days,
         };
+        self.enqueue(state, event);
+        per_call.map(|_| ())
+    }
+    fn enqueue(&self, state: &mut State, event: Event) {
+        let shared = self;
+        let opts = &self.options;
         if let Some(store) = &shared.store {
             let _journal = shared.journal.lock().unwrap();
             state.queue.journal_seq = shared.next_seq();
@@ -1024,7 +1046,6 @@ impl Shared {
             shared.build(state);
             state.snapshot_deadline = None;
         }
-        per_call.map(|_| ())
     }
 
     fn valid_duration(&self, ms: f64) -> bool {
@@ -1145,6 +1166,7 @@ impl Shared {
         warn
     }
     fn start_flush(&self, state: &mut State) -> bool {
+        self.finish_picture(state, None);
         self.build(state);
         let warn = self.save(state);
         self.changed.notify_all();
@@ -1193,6 +1215,17 @@ impl Shared {
                 drop(state);
                 self.run_due();
                 state = self.state.lock().unwrap();
+                continue;
+            }
+            let picture = state.waiting.as_ref().map(|w| w.deadline);
+            if picture.is_some_and(|t| t <= now) {
+                self.finish_picture(&mut state, None);
+                self.changed.notify_all();
+                if state.snapshot_deadline.is_none() && self.save(&mut state) {
+                    drop(state);
+                    self.warn_storage();
+                    state = self.state.lock().unwrap();
+                }
                 continue;
             }
             let flush_due = state.deadline.is_some_and(|t| t <= now);
@@ -1264,6 +1297,7 @@ impl Shared {
                 .iter()
                 .map(|b| b.due)
                 .chain(attachment)
+                .chain(picture)
                 .chain(poll_frames.then(|| now + Duration::from_secs(1)))
                 .chain(state.summary_deadline)
                 .chain(state.deadline)

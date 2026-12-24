@@ -39,6 +39,14 @@ impl Server {
         self.receive(&format!("POST {path}?key=a%26b "), None)
     }
     pub(crate) fn receive(&self, line: &str, token: Option<&str>) -> (TcpStream, Vec<u8>) {
+        self.receive_type(line, token, "text/plain")
+    }
+    pub(crate) fn receive_type(
+        &self,
+        line: &str,
+        token: Option<&str>,
+        mime: &str,
+    ) -> (TcpStream, Vec<u8>) {
         let start = Instant::now();
         self.listener.set_nonblocking(true).unwrap();
         let mut socket = loop {
@@ -75,7 +83,11 @@ impl Server {
         if token.is_some() {
             assert!(headers.iter().any(|h| h.starts_with("authorization:")));
         }
-        assert!(headers.iter().any(|h| h == "content-type: text/plain"));
+        assert!(
+            headers
+                .iter()
+                .any(|h| h == &format!("content-type: {mime}"))
+        );
         assert!(!headers.iter().any(|h| h.starts_with("content-encoding:")));
         let size = headers
             .iter()
