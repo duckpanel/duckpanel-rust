@@ -408,7 +408,7 @@ extern "C" fn handler(sig: i32, info: *mut siginfo_t, uc: *mut c_void) {
     unsafe {
         match old.sa_sigaction {
             SIG_DFL => {
-                // Fatal now if this thread unblocked it, else once we return; a fault also repeats.
+                // Fatal now if unblock() ran in this call, else on return; a fault also repeats.
                 raise(sig);
             }
             SIG_IGN => {}
