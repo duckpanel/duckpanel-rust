@@ -133,6 +133,10 @@ fn cap(lines: &mut Vec<String>) {
         keep += 1;
     }
     lines.drain(..lines.len() - keep);
+    // A single blank line has no bytes after joining.
+    if matches!(lines.as_slice(), [line] if line.is_empty()) {
+        lines.clear();
+    }
 }
 
 impl Shared {
@@ -188,34 +192,45 @@ impl Shared {
         }
         crate::queue::gzip(lines.join("\n").as_bytes()).ok()
     }
-    pub(super) fn hold_log(&self, p: &mut Properties, bytes: Vec<u8>) {
-        let Ok(mut held) = self.held.lock() else {
-            return;
-        };
-        if held.len() >= MAX_HELD
-            || held.values().map(|h| h.bytes.len()).sum::<usize>() + bytes.len() > 5 * 1024 * 1024
-        {
-            return;
+    pub(super) fn queue_with_log(
+        &self,
+        mut p: Properties,
+        log: Option<Vec<u8>>,
+        queue: impl FnOnce(Properties) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let Some(bytes) = log else { return queue(p) };
+        // The caller holds state through admission and enqueue. Release the
+        // attachment lock before journal I/O.
+        let fits = self.held.lock().is_ok_and(|held| {
+            held.len() < MAX_HELD
+                && held.values().map(|h| h.bytes.len()).sum::<usize>() + bytes.len()
+                    <= 5 * 1024 * 1024
+        });
+        if !fits {
+            return queue(p);
         }
         let id = Uuid::new_v4().to_string();
         let previous = p.insert(
             "$attachments".into(),
             json!([{"id":id,"kind":"log","bytes":bytes.len()}]),
         );
-        if p.len() > 255 || errors::size(p) > errors::MAX {
+        if p.len() > 255 || errors::size(&p) > errors::MAX {
             p.remove("$attachments");
             if let Some(value) = previous {
                 p.insert("$attachments".into(), value);
             }
-            return;
+            return queue(p);
         }
-        held.insert(
+        let captured = SystemTime::now();
+        queue(p)?;
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).insert(
             id,
             Held {
                 bytes,
                 content_type: "text/plain",
-                captured: SystemTime::now(),
+                captured,
             },
         );
+        Ok(())
     }
 }

@@ -195,3 +195,142 @@ fn full_props_keep_report_without_holding_log() {
     assert!(!p.contains_key("$attachments"));
     assert!(c.shared().held.lock().unwrap().is_empty());
 }
+
+#[test]
+fn empty_join_skips_review_and_storage() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let count = calls.clone();
+    let c = client(Options {
+        before_attachment: Some(Arc::new(move |info| {
+            count.fetch_add(1, Ordering::Relaxed);
+            info.lines = Some(vec![String::new()]);
+            true
+        })),
+        ..options()
+    });
+    c.record_log("\n");
+    assert!(!report(&c, false, "before").contains_key("$attachments"));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    c.record_log("line");
+    assert!(!report(&c, false, "after").contains_key("$attachments"));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(c.shared().held.lock().unwrap().is_empty());
+}
+
+#[test]
+fn review_can_call_client_and_sees_final_type() {
+    let target = Arc::new(std::sync::OnceLock::<Weak<Handle>>::new());
+    let weak = target.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let c = client(Options {
+        before_send: Some(Arc::new(|mut p| {
+            p.insert("$error_type".into(), "changed".into());
+            Some(p)
+        })),
+        before_attachment: Some(Arc::new(move |info| {
+            let c = Client(weak.get().unwrap().upgrade().unwrap());
+            c.screen("x");
+            let id = c.distinct_id();
+            assert!(c.shared().journal.try_lock().is_ok());
+            assert!(c.shared().logs.try_lock().is_ok());
+            assert!(c.shared().held.try_lock().is_ok());
+            tx.send((id, info.error_type.clone())).unwrap();
+            true
+        })),
+        ..options()
+    });
+    target.set(Arc::downgrade(&c.0)).unwrap();
+    let id = c.distinct_id();
+    c.record_log("line");
+    let worker = thread::spawn(move || report(&c, false, "original"));
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        (id, "changed".into())
+    );
+    let p = worker.join().unwrap();
+    assert_eq!(p["$error_type"], "changed");
+    assert!(p.contains_key("$attachments"));
+}
+
+#[test]
+fn first_binding_respects_initial_consent() {
+    let mut writer = LogWriter::new();
+    let first = client(Options {
+        opt_out_by_default: true,
+        log_writer: Some(writer.clone()),
+        ..options()
+    });
+    let second = client(Options {
+        log_writer: Some(writer.clone()),
+        ..options()
+    });
+    writer.write_all(b"private").unwrap();
+    first.record_log("private");
+    first.opt_in();
+    writer.write_all(b"allowed").unwrap();
+    assert_eq!(log(&first, &report(&first, false, "first")), "allowed");
+    assert!(!report(&second, false, "second").contains_key("$attachments"));
+}
+
+#[test]
+fn one_write_keeps_newest_lines_and_complete_scalars() {
+    let c = client(options());
+    let mut input = (0..600)
+        .map(|i| format!("{i}\n"))
+        .collect::<String>()
+        .into_bytes();
+    let prefix = "a".repeat(2047);
+    input.extend_from_slice(format!("{prefix}é\n").as_bytes());
+    input.extend_from_slice(b"x\xffy");
+    assert_eq!(c.log_writer().write(&input).unwrap(), input.len());
+    let mut expected = (102..600).map(|i| i.to_string()).collect::<Vec<_>>();
+    expected.extend([prefix, "x\u{fffd}y".into()]);
+    assert_eq!(log(&c, &report(&c, false, "many")), expected.join("\n"));
+}
+
+#[test]
+fn held_byte_limit_includes_new_log() {
+    let c = client(options());
+    c.record_log("line");
+    let p = report(&c, false, "first");
+    let size = p["$attachments"][0]["bytes"].as_u64().unwrap() as usize;
+    let mut held = c.shared().held.lock().unwrap();
+    held.values_mut()
+        .next()
+        .unwrap()
+        .bytes
+        .resize(5 * 1024 * 1024 - size, 0);
+    drop(held);
+    assert_eq!(log(&c, &report(&c, false, "exact")), "line");
+    assert!(!report(&c, false, "over").contains_key("$attachments"));
+    assert_eq!(c.shared().held.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn full_byte_budget_preserves_fitted_props() {
+    let c = client(options());
+    let mut expected = report(&c, false, "large");
+    c.shared().state.lock().unwrap().trail.clear();
+    expected.insert("pad".into(), "".into());
+    let pad = "a".repeat(errors::MAX - errors::size(&expected));
+    expected.insert("pad".into(), pad.clone().into());
+    c.register(Properties::from_iter([("pad".into(), pad.into())]));
+    c.record_log("line");
+    let p = report(&c, false, "large");
+    assert_eq!(errors::size(&p), errors::MAX);
+    assert!(!p.contains_key("$attachments"));
+    assert!(c.shared().held.lock().unwrap().is_empty());
+}
+
+#[test]
+fn failed_queue_releases_log() {
+    let c = client(options());
+    let result = c
+        .shared()
+        .queue_with_log(Properties::new(), Some(vec![1]), |p| {
+            assert_eq!(p["$attachments"][0]["kind"], "log");
+            Err("queue failed")
+        });
+    assert_eq!(result, Err("queue failed"));
+    assert!(c.shared().held.lock().unwrap().is_empty());
+}

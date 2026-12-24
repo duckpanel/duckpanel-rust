@@ -290,10 +290,9 @@ impl Client {
             if merged.len() <= 255 && size(&merged) <= MAX {
                 p = merged;
             }
-            if let Some(bytes) = log {
-                shared.hold_log(&mut p, bytes);
-            }
-            self.queue_event(s, "$error", p, Properties::new(), None, time)
+            shared.queue_with_log(p, log, |p| {
+                self.queue_event(s, "$error", p, Properties::new(), None, time)
+            })
         });
     }
 }
