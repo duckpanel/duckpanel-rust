@@ -8,6 +8,26 @@ use tauri::{
     plugin::{Builder, TauriPlugin},
 };
 
+/// A timed HTTP call. Dropping it without calling [`HttpCall::end`] skips it.
+pub struct HttpCall(duckpanel::CallTimer);
+
+impl HttpCall {
+    /// Finish timing with the response status, or `None` if no response arrived.
+    pub fn end(self, status: Option<u16>) {
+        self.0.end(status);
+    }
+}
+
+/// Start timing an HTTP call from Rust with any client, including inside a command.
+/// Use the web SDK for web view `fetch` and XHR calls.
+///
+/// Returns `None` when the app has no managed Duckpanel client, for example
+/// before plugin setup or if initialization failed.
+pub fn request<R: Runtime>(app: &impl Manager<R>, method: &str, url: &str) -> Option<HttpCall> {
+    let client = app.try_state::<duckpanel::Client>()?;
+    Some(HttpCall(client.start_call(method, url)))
+}
+
 pub fn init<R: Runtime>(key: &str, mut options: duckpanel::Options) -> TauriPlugin<R> {
     let key = key.to_owned();
     const EXIT_TIMEOUT: Duration = Duration::from_secs(3);

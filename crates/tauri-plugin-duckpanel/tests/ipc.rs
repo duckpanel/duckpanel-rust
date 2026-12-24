@@ -307,3 +307,52 @@ fn only_first_paint_can_record_cold_start() {
         }
     }
 }
+
+#[test]
+fn request_without_plugin_returns_none() {
+    let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+    assert!(tauri_plugin_duckpanel::request(&app, "GET", "http://localhost/").is_none());
+}
+
+#[test]
+fn request_times_rust_http_calls() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    };
+    fn assert_send<T: Send>() {}
+    assert_send::<tauri_plugin_duckpanel::HttpCall>();
+
+    let storage = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let clock = Arc::new(AtomicU64::new(0));
+    let now = clock.clone();
+    let options = duckpanel::Options {
+        endpoint: "http://127.0.0.1:0".into(),
+        storage_directory: Some(storage.path().into()),
+        monotonic_clock: Some(Arc::new(move || now.load(Relaxed) as f64)),
+        performance: duckpanel::PerformanceOptions {
+            hangs: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let app = mock_builder()
+        .plugin(tauri_plugin_duckpanel::init("test", options))
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let call =
+        tauri_plugin_duckpanel::request(&app, "post", "http://localhost:8080/items/42#f").unwrap();
+    clock.store(35, Relaxed);
+    call.end(Some(503));
+    clock.fetch_add(60_000, Relaxed);
+    let client = app.state::<duckpanel::Client>();
+    client.run_due();
+    let events = measurements(&client, &storage);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"], "$network_stats");
+    let props = &events[0]["props"];
+    assert_eq!(props["$endpoint"], "localhost:8080/items/*");
+    assert_eq!(props["$method"], "POST");
+    assert_eq!(props["$failed"], 1);
+    assert_eq!(props["$buckets"][2], 1);
+}
