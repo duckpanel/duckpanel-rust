@@ -175,6 +175,16 @@ and system crash reports still work. If the file can't be opened, the SDK
 logs one warning and skips installation. Another library can replace the
 handler later.
 
+If your app or a library recovers from a crash signal, set
+`native_crashes: Some(false)`. For example, a JIT or WebAssembly runtime
+may use guard pages, and a JVM may handle signals internally. Duckpanel
+records the crash before the previous handler can recover. The next launch
+then reports a false crash, and native crash and hang capture stop for
+the rest of the original run.
+
+A child process forked without `exec` inherits the handler. Duckpanel
+reports a crash in that child as a crash in the app.
+
 The handler is installed even under a debugger. The debugger gets the
 signal first, so a crash usually stops there and goes unreported.
 
@@ -249,12 +259,14 @@ Keep debug info in your release build. In the workspace `Cargo.toml`, use
 ```toml
 [profile.release]
 debug = "line-tables-only"
+split-debuginfo = "packed"
 ```
 
 `debug = true` also works. You can ship a stripped binary
 (`strip = "symbols"`) if you keep the matching debug files for upload.
 
-- On macOS, the default `split-debuginfo = "packed"` creates
+- On macOS, the default `"unpacked"` leaves a debug map pointing to object
+  files. Setting `split-debuginfo = "packed"` creates
   `target/release/<bin>.dSYM`. Its UUID matches the binary's.
 - On Linux, keep the unstripped binary or run
   `objcopy --only-keep-debug <bin> <bin>.debug` before stripping.

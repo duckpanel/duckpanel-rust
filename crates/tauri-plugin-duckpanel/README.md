@@ -174,8 +174,17 @@ once per client at startup and installs no native crash handler.
 
 ### Readable native crashes
 
-Set `debug = "line-tables-only"` under `[profile.release]`. Keep the macOS
-dSYM or the unstripped Linux binary with its GNU build ID. Set
+In the workspace `Cargo.toml`, use
+
+```toml
+[profile.release]
+debug = "line-tables-only"
+split-debuginfo = "packed"
+```
+
+On macOS, this creates `target/release/<bin>.dSYM` with the same UUID as
+the binary. Keep that bundle. On Linux, keep the unstripped binary with
+its GNU build ID. Set
 `DUCKPANEL_UPLOAD_TOKEN` in the environment. Never commit it.
 After `cargo build --release`, run `npx duckpanel symbols upload target/release`.
 See [Readable native crashes](../../README.md#readable-native-crashes).
