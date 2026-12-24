@@ -312,3 +312,26 @@ impl Shared {
         }
     }
 }
+
+#[cfg(test)]
+impl Shared {
+    pub(super) fn advance_upload(&self, id: &str, attempt: u32) -> Instant {
+        let (state, timeout) = self
+            .changed
+            .wait_timeout_while(self.state.lock().unwrap(), Duration::from_secs(3), |_| {
+                self.held
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .is_some_and(|h| h.attempts < attempt)
+            })
+            .unwrap();
+        drop(state);
+        assert!(!timeout.timed_out(), "retry was not scheduled");
+        let mut held = self.held.lock().unwrap();
+        let log = held.get_mut(id).unwrap();
+        assert_eq!(log.attempts, attempt);
+        let (_, due) = log.wanted.as_mut().unwrap();
+        std::mem::replace(due, Instant::now())
+    }
+}

@@ -424,24 +424,84 @@ fn discard_unwanted() {
 }
 
 #[test]
-fn upload_retry_and_limit() {
-    for statuses in [&[503, 200][..], &[429, 503, 503, 503, 503]] {
-        let (server, c, id) = queued(1);
-        c.hold_worker(false);
-        answer(server.request().0, 200, &wanted(&id));
-        let mut start = None;
-        for &status in statuses {
-            let socket = put(&server, &c, &id);
-            if let Some(first) = start {
-                assert!(Instant::now().duration_since(first) >= Duration::from_millis(790));
-            } else {
-                start = Some(Instant::now());
-            }
-            answer(socket, status, "");
-        }
-        finished(&server, &c);
-    }
+fn upload_retries_after_backoff() {
+    let (server, c, id) = queued(1);
+    c.hold_worker(false);
+    answer(server.request().0, 200, &wanted(&id));
+    let first = put(&server, &c, &id);
+    let start = Instant::now();
+    answer(first, 503, "");
+    let second = put(&server, &c, &id);
+    assert!(start.elapsed() >= Duration::from_millis(790));
+    answer(second, 200, "");
+    finished(&server, &c);
 }
+
+#[test]
+fn upload_stops_after_five_failures() {
+    let (server, c, id) = queued(1);
+    c.hold_worker(false);
+    answer(server.request().0, 200, &wanted(&id));
+    for (i, status) in [429, 503, 503, 503].into_iter().enumerate() {
+        let socket = put(&server, &c, &id);
+        c.hold_worker(true);
+        let before = Instant::now();
+        answer(socket, status, "");
+        let due = c.shared().advance_upload(&id, i as u32 + 1);
+        // The worker scheduled the retry between the response and observation.
+        assert!(due >= before + Duration::from_millis(800 << i));
+        assert!(due <= Instant::now() + Duration::from_millis(1200 << i));
+        c.hold_worker(false);
+    }
+    answer(put(&server, &c, &id), 503, "");
+    finished(&server, &c);
+}
+
+#[test]
+fn retried_batch_keeps_log() {
+    let (server, c, id) = queued(1);
+    c.hold_worker(false);
+    let (socket, body) = server.request();
+    c.hold_worker(true);
+    answer(socket, 503, "");
+    let shared = c.shared();
+    let (mut state, timeout) = shared
+        .changed
+        .wait_timeout_while(shared.state.lock().unwrap(), Duration::from_secs(3), |s| {
+            s.queue.outbox.front().is_some_and(|b| b.attempts == 0)
+        })
+        .unwrap();
+    assert!(!timeout.timed_out());
+    state.queue.outbox.front_mut().unwrap().due = Instant::now();
+    drop(state);
+    c.hold_worker(false);
+    let (socket, retried) = server.request();
+    assert_eq!(retried, body);
+    answer(socket, 200, &wanted(&id));
+    answer(put(&server, &c, &id), 200, "");
+    finished(&server, &c);
+}
+
+#[test]
+fn expiry_during_failed_upload_discards_log() {
+    let (server, c, id) = queued(1);
+    c.hold_worker(false);
+    answer(server.request().0, 200, &wanted(&id));
+    let socket = put(&server, &c, &id);
+    // Prevent the next worker iteration from cleaning up an expired retry.
+    c.hold_worker(true);
+    c.shared()
+        .held
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .captured -= Duration::from_secs(86400);
+    answer(socket, 503, "");
+    finished(&server, &c);
+    c.hold_worker(false);
+}
+
 #[test]
 fn clear_during_upload() {
     for clear in [Client::reset, Client::opt_out] {
@@ -473,17 +533,31 @@ fn expired_log_is_never_uploaded() {
 }
 #[test]
 fn eviction_discards_log() {
-    let mut server = Server::new();
-    server.options.attach_logs = true;
-    server.options.max_queued_events = 100;
-    server.options.flush_at = 1;
-    let c = server.client();
-    c.hold_worker(true);
-    c.record_log("sample");
-    c.capture_unhandled_with("error", "", vec![], Properties::new());
-    assert_eq!(c.shared().held.lock().unwrap().len(), 1);
-    for _ in 0..100 {
-        c.track("marker", Properties::new(), None);
+    for flush_at in [1, 500] {
+        let mut server = Server::new();
+        server.options.attach_logs = true;
+        server.options.max_queued_events = 100;
+        server.options.flush_at = flush_at;
+        let c = server.client();
+        c.hold_worker(true);
+        c.record_log("sample");
+        c.capture_unhandled_with("error", "", vec![], Properties::new());
+        assert_eq!(c.shared().held.lock().unwrap().len(), 1);
+        {
+            let state = c.shared().state.lock().unwrap();
+            let q = &state.queue;
+            if flush_at == 1 {
+                assert_eq!(q.outbox.front().unwrap().attachment_ids.len(), 1);
+                assert!(q.pending.is_empty());
+            } else {
+                assert!(q.outbox.is_empty());
+                assert_eq!(q.pending.len(), 1);
+            }
+        }
+        for _ in 0..100 {
+            c.track("marker", Properties::new(), None);
+        }
+        assert!(c.shared().held.lock().unwrap().is_empty());
+        c.opt_out(); // Clear marker events before shutdown with the worker held.
     }
-    assert!(c.shared().held.lock().unwrap().is_empty());
 }

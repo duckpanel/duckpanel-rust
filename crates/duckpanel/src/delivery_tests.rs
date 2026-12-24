@@ -46,8 +46,7 @@ impl Server {
                 Ok((s, _)) => break s,
                 Err(e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
-                        && start.elapsed()
-                            < Duration::from_secs(if token.is_some() { 12 } else { 5 }) =>
+                        && start.elapsed() < Duration::from_secs(5) =>
                 {
                     thread::park_timeout(Duration::from_millis(2))
                 }
