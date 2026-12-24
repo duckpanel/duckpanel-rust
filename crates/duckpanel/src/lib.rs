@@ -102,3 +102,5 @@ pub fn resolve_endpoint(value: Option<&serde_json::Value>) -> Result<&str, &'sta
     }
     Ok(raw.trim_end_matches('/'))
 }
+mod pixels;
+pub use pixels::{Rect, Regions, encode_screenshot};
