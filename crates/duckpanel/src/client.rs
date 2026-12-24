@@ -345,6 +345,12 @@ pub fn init(key: &str, options: Options) -> Option<Client> {
     *slot = Arc::downgrade(&client.0);
     Some(client)
 }
+#[cfg(test)]
+thread_local! {
+    // A client created on this thread starts with its worker held, before it
+    // can batch what the journal or recovery queued at launch.
+    pub(crate) static HOLD_NEW_WORKERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 impl Client {
     #[cfg(test)]
     pub(crate) fn hold_worker(&self, on: bool) {
@@ -477,7 +483,7 @@ impl Client {
                 deadline,
                 snapshot_deadline: None,
                 #[cfg(test)]
-                worker_held: false,
+                worker_held: HOLD_NEW_WORKERS.get(),
                 stopped: false,
                 save_failed: store.as_ref().is_some_and(Store::journal_disabled),
             }),

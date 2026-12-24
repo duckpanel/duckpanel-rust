@@ -251,8 +251,20 @@ fn saved_hang() -> (Server, PathBuf) {
     assert!(path.exists());
     (server, path)
 }
+// A client whose worker is held from the start: a launch with journalled
+// events flushes at once, which would move them out of `pending` first.
+fn held_client(server: &Server) -> Client {
+    crate::client::HOLD_NEW_WORKERS.set(true);
+    let client = server.client();
+    crate::client::HOLD_NEW_WORKERS.set(false);
+    client
+}
+// The errors queued at launch; releases the worker so a drop can flush.
 fn hang_errors(c: &Client) -> Vec<Properties> {
-    let s = c.shared().state.lock().unwrap();
+    let mut s = c.shared().state.lock().unwrap();
+    assert!(s.worker_held, "create the client with held_client");
+    s.worker_held = false;
+    c.shared().changed.notify_all();
     s.queue
         .pending
         .iter()
@@ -264,7 +276,7 @@ fn hang_errors(c: &Client) -> Vec<Properties> {
 #[test]
 fn a_saved_hang_is_sent_once_as_fatal() {
     let (server, path) = saved_hang();
-    let client = server.client();
+    let client = held_client(&server);
     assert!(!path.exists());
     let errors = hang_errors(&client);
     assert_eq!(errors.len(), 1);
@@ -281,14 +293,14 @@ fn a_saved_hang_is_sent_once_as_fatal() {
     assert!(p.get("$attachments").is_none());
     // The closing flush moves it to a stored batch; a later launch adds none.
     drop(client);
-    assert!(hang_errors(&server.client()).is_empty());
+    assert!(hang_errors(&held_client(&server)).is_empty());
 }
 
 #[test]
 fn a_crash_wins_over_a_saved_hang() {
     let (server, path) = saved_hang();
     fs::write(store_path(&server), record("1", 0, CONTEXT)).unwrap();
-    let client = server.client();
+    let client = held_client(&server);
     assert!(!path.exists());
     let errors = hang_errors(&client);
     assert_eq!(errors.len(), 1);
@@ -309,7 +321,7 @@ fn bad_saved_hangs_are_deleted_unsent() {
         b"garbage".to_vec(),
     ] {
         fs::write(&path, bytes).unwrap();
-        let client = server.client();
+        let client = held_client(&server);
         assert!(!path.exists());
         assert!(hang_errors(&client).is_empty());
     }
@@ -319,7 +331,7 @@ fn bad_saved_hangs_are_deleted_unsent() {
 fn a_saved_hang_under_a_debugger_is_deleted_unsent() {
     let (server, path) = saved_hang();
     native::test_switch(native::DEBUGGER, true);
-    let client = server.client();
+    let client = held_client(&server);
     native::test_switch(native::DEBUGGER, false);
     assert!(!path.exists());
     assert!(hang_errors(&client).is_empty());
@@ -373,7 +385,7 @@ fn a_journalled_panic_deletes_the_saved_hang() {
         .unwrap();
     assert_eq!(status.code(), Some(42));
     assert!(!path.exists());
-    let errors = hang_errors(&server.client());
+    let errors = hang_errors(&held_client(&server));
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0]["$error_type"], "panic");
     assert_eq!(errors[0]["$fatal"], true);
