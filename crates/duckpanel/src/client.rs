@@ -24,6 +24,7 @@ use std::{
 
 pub type Properties = Map<String, Value>;
 type Logger = Arc<dyn Fn(&str) + Send + Sync>;
+type NetworkName = Arc<dyn Fn(&str, &str, &str) -> Option<String> + Send + Sync>;
 type BeforeSend = Arc<dyn Fn(Properties) -> Option<Properties> + Send + Sync>;
 pub type MonotonicClock = Arc<dyn Fn() -> f64 + Send + Sync>;
 
@@ -68,6 +69,8 @@ pub struct Options {
     pub monotonic_clock: Option<MonotonicClock>,
     pub capture_errors: bool,
     pub environment: Option<String>,
+    /// Receives the URL, method and default endpoint name. Return None to omit the call.
+    pub network_name: Option<NetworkName>,
     pub before_send: Option<BeforeSend>,
     pub release: Option<String>,
     pub app_version: Option<String>,
@@ -92,6 +95,7 @@ impl Default for Options {
             monotonic_clock: None,
             capture_errors: false,
             environment: None,
+            network_name: None,
             before_send: None,
             release: None,
             app_version: None,
@@ -240,6 +244,22 @@ struct Shared {
 struct Handle(Arc<Shared>);
 #[derive(Clone)]
 pub struct Client(Arc<Handle>);
+
+#[doc(hidden)]
+pub struct CallTimer {
+    client: Client,
+    method: String,
+    url: String,
+    start: f64,
+}
+
+impl CallTimer {
+    pub fn end(self, status: Option<u16>) {
+        let ms = self.client.monotonic_ms() - self.start;
+        self.client
+            .record_request(&self.url, &self.method, ms, status);
+    }
+}
 
 static FIRST: Mutex<Weak<Handle>> = Mutex::new(Weak::new());
 
@@ -482,6 +502,54 @@ impl Client {
             .watch_frames = true;
         shared.changed.notify_all();
     }
+    #[doc(hidden)]
+    pub fn start_call(&self, method: &str, url: &str) -> CallTimer {
+        CallTimer {
+            client: self.clone(),
+            method: method.into(),
+            url: url.into(),
+            start: self.monotonic_ms(),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn record_request(&self, url: &str, method: &str, ms: f64, status: Option<u16>) {
+        if !self.measures(PerformanceKind::Network) {
+            return;
+        }
+        let options = &self.shared().options;
+        let Ok(request) = url::Url::parse(url) else {
+            return;
+        };
+        let Ok(base) = url::Url::parse(&options.endpoint) else {
+            return;
+        };
+        if request.origin() == base.origin()
+            && request
+                .path()
+                .strip_prefix(base.path().trim_end_matches('/'))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        {
+            return;
+        }
+        let Some(mut name) = crate::naming::parsed_endpoint_name(&request) else {
+            return;
+        };
+        if let Some(callback) = &options.network_name {
+            let Ok(Some(custom)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                callback(url, method, &name)
+            })) else {
+                return;
+            };
+            if custom.is_empty() {
+                (options.logger)("duckpanel: empty network_name result; using default");
+            } else {
+                name = custom;
+            }
+        }
+        self.record_call(&name, method, ms, status);
+    }
+
     #[doc(hidden)]
     pub fn record_call(&self, endpoint: &str, method: &str, ms: f64, status: Option<u16>) {
         if !self.measures(PerformanceKind::Network) {

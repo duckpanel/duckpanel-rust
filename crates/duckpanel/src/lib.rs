@@ -12,7 +12,9 @@ mod tests {
 
 mod client;
 #[doc(hidden)]
-pub use client::PerformanceKind;
+pub use client::{CallTimer, PerformanceKind};
+#[doc(hidden)]
+pub use naming::endpoint_name;
 #[cfg(test)]
 mod contract_tests;
 #[cfg(test)]

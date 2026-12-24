@@ -189,3 +189,17 @@ fn lifetime_validation() {
         assert!(Ttl::validate(&json!({"days":days}), 0).is_ok());
     }
 }
+
+#[test]
+fn endpoint_naming_cases() {
+    let cases: Value =
+        serde_json::from_slice(&fs::read(fixture("naming-cases.json")).unwrap()).unwrap();
+    for case in cases["endpoints"].as_array().unwrap() {
+        let url = case["url"].as_str().unwrap();
+        assert_eq!(
+            crate::endpoint_name(url).as_deref(),
+            case["name"].as_str(),
+            "{url}"
+        );
+    }
+}

@@ -696,3 +696,123 @@ fn recorder_validation_and_rounding() {
         assert!(event.props.contains_key("$session_id"));
     }
 }
+
+#[test]
+fn request_histogram() {
+    let p = Probe::default();
+    let c = p.client();
+    let users = "https://api.example.com/users";
+    c.record_request(&format!("{users}/1"), "get", 10., Some(200));
+    c.record_request(&format!("{users}/2"), "GET", 11., Some(200));
+    c.record_request(&format!("{users}/3"), "GET", 30001., Some(503));
+    c.record_request(users, "POST", 5., None);
+    p.advance(60000.);
+    c.run_due();
+    let events = pending(&c);
+    assert_eq!(events.len(), 2);
+    for e in &events {
+        assert_eq!(e.event, "$network_stats");
+        assert_eq!(e.props["$failed"], 1);
+        assert!(!e.props.contains_key("$session_id"));
+    }
+    let get = &events[0].props;
+    let post = &events[1].props;
+    assert_eq!(get["$method"], "GET");
+    assert_eq!(get["$endpoint"], "api.example.com/users/*");
+    assert_eq!(
+        get["$buckets"],
+        json!([1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    );
+    assert_eq!(post["$method"], "POST");
+    assert_eq!(post["$endpoint"], "api.example.com/users");
+    assert_eq!(
+        post["$buckets"],
+        json!([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    );
+}
+
+#[test]
+fn request_names() {
+    let p = Probe::default();
+    let mut opts = p.options();
+    let own = format!("{}/v1/batch?key=test", opts.endpoint);
+    let calls = Arc::new(AtomicU32::new(0));
+    let count = calls.clone();
+    opts.network_name = Some(Arc::new(move |url, method, name| {
+        count.fetch_add(1, Ordering::Relaxed);
+        if url.contains("/drop/") {
+            None
+        } else if url.contains("/rename/") && method == "GET" {
+            Some("renamed".into())
+        } else if url.contains("/empty/") {
+            Some(String::new())
+        } else if url.contains("/panic/") {
+            panic!("callback")
+        } else {
+            Some(name.into())
+        }
+    }));
+    let c = Client::new("k", opts).unwrap();
+    c.record_request(&own, "GET", 10., Some(200));
+    for path in ["drop", "rename", "keep", "empty", "panic"] {
+        c.record_request(
+            &format!("https://api.example.com/{path}/1"),
+            "GET",
+            10.,
+            Some(200),
+        );
+    }
+    p.advance(60000.);
+    c.run_due();
+    assert_eq!(calls.load(Ordering::Relaxed), 5);
+    p.warnings(1);
+    let events = pending(&c);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].props["$endpoint"], "renamed");
+    assert_eq!(events[1].props["$endpoint"], "api.example.com/keep/*");
+    assert_eq!(events[2].props["$endpoint"], "api.example.com/empty/*");
+}
+
+#[test]
+fn disabled_requests_skip_callback() {
+    for network in [false, true] {
+        let p = Probe::default();
+        let mut opts = p.options();
+        opts.performance.network = network;
+        if network {
+            opts.performance_sample_rate = 0.;
+        }
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = called.clone();
+        opts.network_name = Some(Arc::new(move |_, _, name| {
+            flag.store(true, Ordering::Relaxed);
+            Some(name.into())
+        }));
+        let c = Client::new("k", opts).unwrap();
+        c.record_request("https://api.example.com", "GET", 5., None);
+        p.advance(60000.);
+        c.run_due();
+        assert!(!called.load(Ordering::Relaxed));
+        assert!(pending(&c).is_empty());
+    }
+}
+
+#[test]
+fn call_timer_counts_only_completed_calls() {
+    let p = Probe::default();
+    let c = p.client();
+    let url = "https://api.example.com/1";
+    drop(c.start_call("GET", url));
+    let timer = c.start_call("GET", url);
+    p.advance(120.);
+    timer.end(Some(200));
+    p.advance(60000.);
+    c.run_due();
+    let events = pending(&c);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].props["$failed"], 0);
+    assert_eq!(
+        events[0].props["$buckets"],
+        json!([0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    );
+}
