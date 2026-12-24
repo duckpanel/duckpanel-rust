@@ -325,3 +325,56 @@ fn a_saved_hang_under_a_debugger_is_deleted_unsent() {
     assert!(!path.exists());
     assert!(hang_errors(&client).is_empty());
 }
+
+const PANIC_CHILD: &str = "DUCKPANEL_HANG_PANIC_CHILD";
+
+// The child: the only client in its process, so the panic hook is its own.
+#[test]
+fn hang_then_panic_child() {
+    let Some(dir) = std::env::var_os(PANIC_CHILD) else {
+        return;
+    };
+    let hang = Store::open(Some(dir.clone().into()), "a&b")
+        .unwrap()
+        .sidecar("hang");
+    let client = Client::new(
+        "a&b",
+        Options {
+            endpoint: "http://127.0.0.1:0".into(),
+            storage_directory: Some(dir.into()),
+            capture_errors: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    client.hang_stack(native::NativeStack::for_test(vec![
+        hang_then_panic_child as *const () as u64,
+    ]));
+    assert!(hang.exists());
+    assert!(std::thread::spawn(|| panic!("failure")).join().is_err());
+    std::process::exit(42);
+}
+
+#[test]
+fn a_journalled_panic_deletes_the_saved_hang() {
+    let mut server = Server::new();
+    server.options.endpoint = "http://127.0.0.1:0".into();
+    let path = store_path(&server).with_extension("hang");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "client::errors::recovery::tests::hang_then_panic_child",
+        ])
+        .env(
+            PANIC_CHILD,
+            server.options.storage_directory.as_ref().unwrap(),
+        )
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(42));
+    assert!(!path.exists());
+    let errors = hang_errors(&server.client());
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["$error_type"], "panic");
+    assert_eq!(errors[0]["$fatal"], true);
+}

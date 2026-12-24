@@ -339,9 +339,10 @@ pub(crate) fn debugger_attached() -> bool {
 }
 
 // Test-only switches, per thread so parallel tests do not see them.
-#[cfg(test)]
+// Used by the macOS sampler only.
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) const FAIL_STATE: u8 = 1;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) const BAD_FRAME: u8 = 2;
 #[cfg(test)]
 pub(crate) const CRASHING: u8 = 4;

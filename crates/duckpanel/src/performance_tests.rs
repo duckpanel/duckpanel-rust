@@ -913,6 +913,9 @@ mod hang_errors {
         c.hang_stack(stack());
         let saved: Value = serde_json::from_slice(&std::fs::read(file(&c)).unwrap()).unwrap();
         assert_eq!(saved["v"], 1);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(file(&c)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
         assert_eq!(saved["props"]["$fatal"], true);
         assert_eq!(
             saved["props"]["$error_message"],

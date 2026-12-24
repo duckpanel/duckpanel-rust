@@ -3,7 +3,11 @@ use crate::{
     native::{self, ModuleInfo, NativeStack},
     stack,
 };
-use std::{fs, io::Read, os::unix::fs::OpenOptionsExt};
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
+};
 
 // What the handler copies into a crash record: the newest whole crumbs that
 // fit in the buffer; a crumb keeps its data only if it is at most 512 bytes.
@@ -207,8 +211,9 @@ impl Shared {
         !o.hang_error.is_zero()
             && o.performance.hangs
             && o.capture_errors
-            && native::sampler_ready(|m| (o.logger)(m))
+            // Before the sampler: a debugged process installs no handler.
             && !native::debugger_attached()
+            && native::sampler_ready(|m| (o.logger)(m))
     }
     /// Holds the hang's report and saves it as the fatal report the next
     /// launch sends if this run dies during the hang.
@@ -240,7 +245,17 @@ impl Shared {
         if let Some(store) = &self.store {
             let temp = store.sidecar("hang-temp");
             let body = json!({"v":1,"time":time,"props":p}).to_string();
-            if fs::write(&temp, body)
+            let write = || {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&temp)?
+                    .write_all(body.as_bytes())
+            };
+            if write()
                 .and_then(|_| fs::rename(&temp, store.sidecar("hang")))
                 .is_err()
             {
