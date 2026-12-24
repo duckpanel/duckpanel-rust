@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-route-name"
+description = "Enables the route_name command without any pre-configured scope."
+commands.allow = ["route_name"]
+
+[[permission]]
+identifier = "deny-route-name"
+description = "Denies the route_name command without any pre-configured scope."
+commands.deny = ["route_name"]

@@ -13,6 +13,12 @@ pub fn init<R: Runtime>(key: &str, mut options: duckpanel::Options) -> TauriPlug
     let mut last_exit_wait: Option<Instant> = None;
     Builder::new("duckpanel")
         .invoke_handler(tauri::generate_handler![
+            commands::time,
+            commands::time_end,
+            commands::screen,
+            commands::route,
+            commands::route_name,
+            commands::screen_load,
             commands::track,
             commands::identify,
             commands::register,
@@ -69,7 +75,7 @@ fn window_event<R: Runtime>(app: &tauri::AppHandle<R>, event: &tauri::WindowEven
             return;
         };
         let client = state.inner().clone();
-        tauri::async_runtime::spawn_blocking(move || client.start_flush());
+        tauri::async_runtime::spawn_blocking(move || client.background());
     }
 }
 
@@ -105,6 +111,7 @@ mod tests {
     #[test]
     fn focus_loss_saves_and_wakes_without_waiting() {
         let (app, dir, server) = pending();
+        app.state::<duckpanel::Client>().record_frame(16.);
         let start = Instant::now();
         // MockRuntime cannot emit focus events and RunEvent::WindowEvent is non-exhaustive.
         window_event(app.handle(), &WindowEvent::Focused(false));
@@ -117,7 +124,7 @@ mod tests {
             e.path().extension().is_some_and(|x| x == "json")
                 && serde_json::from_slice::<serde_json::Value>(&std::fs::read(e.path()).unwrap())
                     .unwrap()["outbox"][0]["count"]
-                    == 1
+                    == 2
         }));
         // Clear queued work before releasing the stalled request and temporary store.
         app.state::<duckpanel::Client>().opt_out();

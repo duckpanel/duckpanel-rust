@@ -54,19 +54,11 @@ fn check_commands(explicit: bool) {
         .build()
         .unwrap();
     let invoke = |command: &str, args: Value| {
-        get_ipc_response(
+        call(
             if command == "identify" { &other } else { &view },
-            tauri::webview::InvokeRequest {
-                cmd: format!("plugin:duckpanel|{command}"),
-                callback: tauri::ipc::CallbackFn(0),
-                error: tauri::ipc::CallbackFn(1),
-                url: "tauri://localhost".parse().unwrap(),
-                body: args.into(),
-                headers: Default::default(),
-                invoke_key: INVOKE_KEY.into(),
-            },
+            command,
+            args,
         )
-        .unwrap()
     };
 
     invoke("opt_out", json!({}));
@@ -164,4 +156,114 @@ fn check_commands(explicit: bool) {
             .next()
             .is_some()
     );
+}
+
+fn call(
+    view: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+    command: &str,
+    args: Value,
+) -> tauri::ipc::InvokeResponseBody {
+    get_ipc_response(
+        view,
+        tauri::webview::InvokeRequest {
+            cmd: format!("plugin:duckpanel|{command}"),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: "tauri://localhost".parse().unwrap(),
+            body: args.into(),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.into(),
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn webview_timings_and_screens() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    };
+    let storage = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let clock = Arc::new(AtomicU64::new(0));
+    let now = clock.clone();
+    let options = duckpanel::Options {
+        endpoint: "http://127.0.0.1:0".into(),
+        storage_directory: Some(storage.path().into()),
+        monotonic_clock: Some(Arc::new(move || now.load(Relaxed) as f64)),
+        ..Default::default()
+    };
+    let mut context = mock_context(noop_assets());
+    let commands = [
+        "time",
+        "time_end",
+        "screen",
+        "route",
+        "route_name",
+        "screen_load",
+    ];
+    for command in commands.into_iter().chain(["capture_error"]) {
+        context.runtime_authority_mut().__allow_command(
+            format!("plugin:duckpanel|{command}"),
+            tauri::utils::acl::ExecutionContext::Local,
+        );
+    }
+    let app = mock_builder()
+        .plugin(tauri_plugin_duckpanel::init("test", options))
+        .build(context)
+        .unwrap();
+    let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let invoke = |command, args| call(&view, command, args);
+    invoke("time", json!({"name":"load"}));
+    invoke("time_end", json!({"name":"load","props":false}));
+    clock.store(1234, Relaxed);
+    invoke("time_end", json!({"name":"load","props":{"n":1}}));
+    invoke("screen", json!({"name":"Cart"}));
+    for command in commands {
+        invoke(command, json!({}));
+        invoke(
+            command,
+            json!({"name":1,"route":false,"path":[],"duration_ms":"240"}),
+        );
+    }
+    invoke("capture_error", json!({"message":"cart"}));
+    invoke("screen_load", json!({"duration_ms":240}));
+    invoke("route", json!({"path":"/orders/8841?tab=2"}));
+    assert_eq!(
+        invoke(
+            "route_name",
+            json!({"route":"/u/550e8400-e29b-41d4-a716-446655440000/edit"})
+        )
+        .deserialize::<String>()
+        .unwrap(),
+        "/u/*/edit"
+    );
+    invoke("capture_error", json!({"message":"orders"}));
+    app.state::<duckpanel::Client>().start_flush();
+    let path = storage
+        .path()
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "json"))
+        .unwrap();
+    let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let bytes: Vec<u8> = serde_json::from_value(saved["outbox"][0]["body"].clone()).unwrap();
+    let batch: Value = serde_json::from_reader(flate2::read::GzDecoder::new(&bytes[..])).unwrap();
+    let events = batch["events"].as_array().unwrap();
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["event"], "$timing");
+    assert_eq!(events[0]["props"]["$name"], "load");
+    assert_eq!(events[0]["props"]["$duration_ms"], 1234);
+    assert_eq!(events[0]["props"]["n"], 1);
+    assert_eq!(events[1]["event"], "$error");
+    assert_eq!(events[1]["props"]["$screen_name"], "Cart");
+    assert_eq!(events[2]["event"], "$screen_load");
+    assert_eq!(events[2]["props"]["$screen_name"], "Cart");
+    assert_eq!(events[2]["props"]["$duration_ms"], 240);
+    assert_eq!(events[3]["props"]["$screen_name"], "/orders/*");
+    app.state::<duckpanel::Client>().opt_out();
 }

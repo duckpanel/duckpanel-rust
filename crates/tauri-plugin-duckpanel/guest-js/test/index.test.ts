@@ -1,8 +1,12 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { track } from "../index";
 
-afterEach(clearMocks);
+afterEach(() => {
+  clearMocks();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 test("track forwards the event to Duckpanel", async () => {
   const calls: unknown[] = [];
@@ -66,4 +70,50 @@ test("forwards each window failure once even after repeated installation", () =>
     [command, { name: reason.name, message: reason.message, stack: reason.stack, context: {} }],
     [command, { name: "Error", message: "offline", context: {} }],
   ]);
+});
+
+test("forwards timers and returns the route name", async () => {
+  const calls: unknown[] = [];
+  mockIPC((command, args) => {
+    calls.push([command, args]);
+    if (command.endsWith("|route_name")) return "/orders/*";
+  });
+  await sdk.time("load");
+  await sdk.timeEnd("load", { n: 1 });
+  expect(await sdk.routeName("/orders/8841")).toBe("/orders/*");
+  expect(calls).toEqual([
+    ["plugin:duckpanel|time", { name: "load" }],
+    ["plugin:duckpanel|time_end", { name: "load", props: { n: 1 } }],
+    ["plugin:duckpanel|route_name", { route: "/orders/8841" }],
+  ]);
+});
+
+test.each(["screen", "route"] as const)("%s measures through the next frame", async (command) => {
+  let now = 10;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  const frame = vi.fn();
+  vi.stubGlobal("requestAnimationFrame", frame);
+  const calls: unknown[] = [];
+  mockIPC((cmd, args) => {
+    calls.push([cmd, args]);
+    now = 50;
+  });
+  const args = command === "screen" ? { name: "Cart" } : { path: "/orders/8841" };
+  const pending = command === "screen" ? sdk.screen("Cart") : sdk.route("/orders/8841");
+  expect(frame).not.toHaveBeenCalled();
+  await pending;
+  expect(calls).toEqual([["plugin:duckpanel|" + command, args]]);
+  expect(frame).toHaveBeenCalledOnce();
+  now = 250;
+  frame.mock.calls[0][0]();
+  expect(calls[1]).toEqual(["plugin:duckpanel|screen_load", { duration_ms: 240 }]);
+});
+
+test("failed screen and route calls resolve without scheduling a load", async () => {
+  const frame = vi.fn();
+  vi.stubGlobal("requestAnimationFrame", frame);
+  mockIPC(async () => { throw new Error("denied"); });
+  await sdk.screen("Cart");
+  await sdk.route("/");
+  expect(frame).not.toHaveBeenCalled();
 });

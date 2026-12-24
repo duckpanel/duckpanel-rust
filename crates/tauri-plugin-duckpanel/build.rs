@@ -1,4 +1,10 @@
 const COMMANDS: &[&str] = &[
+    "time",
+    "time_end",
+    "screen",
+    "route",
+    "route_name",
+    "screen_load",
     "track",
     "identify",
     "register",

@@ -86,3 +86,51 @@ pub fn capture_error(client: State<'_, Client>, request: tauri::ipc::Request<'_>
         a["context"].as_object().cloned().unwrap_or_default(),
     );
 }
+
+#[tauri::command]
+pub fn time(client: State<'_, Client>, request: tauri::ipc::Request<'_>) {
+    if let Some(name) = args(&request)["name"].as_str() {
+        client.time(name);
+    }
+}
+
+#[tauri::command]
+pub fn time_end(client: State<'_, Client>, request: tauri::ipc::Request<'_>) {
+    let a = args(&request);
+    if let Some(name) = a["name"].as_str() {
+        match a.get("props") {
+            None => client.time_end(name, Default::default()),
+            Some(Value::Object(props)) => client.time_end(name, props.clone()),
+            _ => {}
+        }
+    }
+}
+
+#[tauri::command]
+pub fn screen(client: State<'_, Client>, request: tauri::ipc::Request<'_>) {
+    if let Some(name) = args(&request)["name"].as_str() {
+        client.screen(name);
+    }
+}
+
+#[tauri::command]
+pub fn route(client: State<'_, Client>, request: tauri::ipc::Request<'_>) {
+    if let Some(path) = args(&request)["path"].as_str() {
+        client.screen(&duckpanel::route_name(path));
+    }
+}
+
+#[tauri::command]
+pub fn route_name(request: tauri::ipc::Request<'_>) -> String {
+    args(&request)["route"]
+        .as_str()
+        .map(duckpanel::route_name)
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn screen_load(client: State<'_, Client>, request: tauri::ipc::Request<'_>) {
+    if let Some(ms) = args(&request)["duration_ms"].as_f64() {
+        client.record_screen_load(ms);
+    }
+}

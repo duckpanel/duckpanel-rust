@@ -85,3 +85,39 @@ export function captureErrors(): void {
   window.addEventListener("error", onError);
   window.addEventListener("unhandledrejection", onRejection);
 }
+
+export function time(name: string): Promise<void> {
+  return invoke("plugin:duckpanel|time", { name });
+}
+
+export function timeEnd(name: string, props?: Properties): Promise<void> {
+  return invoke("plugin:duckpanel|time_end", { name, props });
+}
+
+export function routeName(route: string): Promise<string> {
+  return invoke("plugin:duckpanel|route_name", { route });
+}
+
+async function measureScreen(command: string, args: Properties): Promise<void> {
+  try {
+    const start = performance.now();
+    await invoke(command, args);
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        void invoke("plugin:duckpanel|screen_load", {
+          duration_ms: performance.now() - start,
+        }).catch(() => {});
+      });
+    }
+  } catch {
+    // A failed measurement must not interrupt navigation.
+  }
+}
+
+export function screen(name: string): Promise<void> {
+  return measureScreen("plugin:duckpanel|screen", { name });
+}
+
+export function route(path: string): Promise<void> {
+  return measureScreen("plugin:duckpanel|route", { path });
+}

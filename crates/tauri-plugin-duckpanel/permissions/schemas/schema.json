@@ -403,6 +403,54 @@
           "markdownDescription": "Denies the reset command without any pre-configured scope."
         },
         {
+          "description": "Enables the route command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-route",
+          "markdownDescription": "Enables the route command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the route command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-route",
+          "markdownDescription": "Denies the route command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the route_name command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-route-name",
+          "markdownDescription": "Enables the route_name command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the route_name command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-route-name",
+          "markdownDescription": "Denies the route_name command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the screen command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-screen",
+          "markdownDescription": "Enables the screen command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the screen command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-screen",
+          "markdownDescription": "Denies the screen command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the screen_load command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-screen-load",
+          "markdownDescription": "Enables the screen_load command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the screen_load command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-screen-load",
+          "markdownDescription": "Denies the screen_load command without any pre-configured scope."
+        },
+        {
           "description": "Enables the set_once command without any pre-configured scope.",
           "type": "string",
           "const": "allow-set-once",
@@ -427,6 +475,30 @@
           "markdownDescription": "Denies the set_user_properties command without any pre-configured scope."
         },
         {
+          "description": "Enables the time command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-time",
+          "markdownDescription": "Enables the time command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the time command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-time",
+          "markdownDescription": "Denies the time command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the time_end command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-time-end",
+          "markdownDescription": "Enables the time_end command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the time_end command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-time-end",
+          "markdownDescription": "Denies the time_end command without any pre-configured scope."
+        },
+        {
           "description": "Enables the track command without any pre-configured scope.",
           "type": "string",
           "const": "allow-track",
@@ -439,10 +511,10 @@
           "markdownDescription": "Denies the track command without any pre-configured scope."
         },
         {
-          "description": "Allows all Duckpanel commands.\n#### This default permission set includes:\n\n- `allow-track`\n- `allow-identify`\n- `allow-register`\n- `allow-set-user-properties`\n- `allow-set-once`\n- `allow-increment`\n- `allow-reset`\n- `allow-opt-in`\n- `allow-opt-out`\n- `allow-has-opted-out`\n- `allow-flush`\n- `allow-capture-error`",
+          "description": "Allows all Duckpanel commands.\n#### This default permission set includes:\n\n- `allow-time`\n- `allow-time-end`\n- `allow-screen`\n- `allow-route`\n- `allow-route-name`\n- `allow-screen-load`\n- `allow-track`\n- `allow-identify`\n- `allow-register`\n- `allow-set-user-properties`\n- `allow-set-once`\n- `allow-increment`\n- `allow-reset`\n- `allow-opt-in`\n- `allow-opt-out`\n- `allow-has-opted-out`\n- `allow-flush`\n- `allow-capture-error`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Allows all Duckpanel commands.\n#### This default permission set includes:\n\n- `allow-track`\n- `allow-identify`\n- `allow-register`\n- `allow-set-user-properties`\n- `allow-set-once`\n- `allow-increment`\n- `allow-reset`\n- `allow-opt-in`\n- `allow-opt-out`\n- `allow-has-opted-out`\n- `allow-flush`\n- `allow-capture-error`"
+          "markdownDescription": "Allows all Duckpanel commands.\n#### This default permission set includes:\n\n- `allow-time`\n- `allow-time-end`\n- `allow-screen`\n- `allow-route`\n- `allow-route-name`\n- `allow-screen-load`\n- `allow-track`\n- `allow-identify`\n- `allow-register`\n- `allow-set-user-properties`\n- `allow-set-once`\n- `allow-increment`\n- `allow-reset`\n- `allow-opt-in`\n- `allow-opt-out`\n- `allow-has-opted-out`\n- `allow-flush`\n- `allow-capture-error`"
         }
       ]
     }

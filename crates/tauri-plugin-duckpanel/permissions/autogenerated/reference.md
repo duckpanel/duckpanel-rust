@@ -4,6 +4,12 @@ Allows all Duckpanel commands.
 
 #### This default permission set includes the following:
 
+- `allow-time`
+- `allow-time-end`
+- `allow-screen`
+- `allow-route`
+- `allow-route-name`
+- `allow-screen-load`
 - `allow-track`
 - `allow-identify`
 - `allow-register`
@@ -263,6 +269,110 @@ Denies the reset command without any pre-configured scope.
 <tr>
 <td>
 
+`duckpanel:allow-route`
+
+</td>
+<td>
+
+Enables the route command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`duckpanel:deny-route`
+
+</td>
+<td>
+
+Denies the route command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`duckpanel:allow-route-name`
+
+</td>
+<td>
+
+Enables the route_name command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`duckpanel:deny-route-name`
+
+</td>
+<td>
+
+Denies the route_name command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`duckpanel:allow-screen`
+
+</td>
+<td>
+
+Enables the screen command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`duckpanel:deny-screen`
+
+</td>
+<td>
+
+Denies the screen command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`duckpanel:allow-screen-load`
+
+</td>
+<td>
+
+Enables the screen_load command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`duckpanel:deny-screen-load`
+
+</td>
+<td>
+
+Denies the screen_load command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `duckpanel:allow-set-once`
 
 </td>
@@ -308,6 +418,58 @@ Enables the set_user_properties command without any pre-configured scope.
 <td>
 
 Denies the set_user_properties command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`duckpanel:allow-time`
+
+</td>
+<td>
+
+Enables the time command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`duckpanel:deny-time`
+
+</td>
+<td>
+
+Denies the time command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`duckpanel:allow-time-end`
+
+</td>
+<td>
+
+Enables the time_end command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`duckpanel:deny-time-end`
+
+</td>
+<td>
+
+Denies the time_end command without any pre-configured scope.
 
 </td>
 </tr>

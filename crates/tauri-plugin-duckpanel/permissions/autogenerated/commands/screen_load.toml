@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-screen-load"
+description = "Enables the screen_load command without any pre-configured scope."
+commands.allow = ["screen_load"]
+
+[[permission]]
+identifier = "deny-screen-load"
+description = "Denies the screen_load command without any pre-configured scope."
+commands.deny = ["screen_load"]

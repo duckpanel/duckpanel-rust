@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-time"
+description = "Enables the time command without any pre-configured scope."
+commands.allow = ["time"]
+
+[[permission]]
+identifier = "deny-time"
+description = "Denies the time command without any pre-configured scope."
+commands.deny = ["time"]

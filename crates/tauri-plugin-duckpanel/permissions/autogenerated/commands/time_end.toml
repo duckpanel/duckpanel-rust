@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-time-end"
+description = "Enables the time_end command without any pre-configured scope."
+commands.allow = ["time_end"]
+
+[[permission]]
+identifier = "deny-time-end"
+description = "Denies the time_end command without any pre-configured scope."
+commands.deny = ["time_end"]
