@@ -111,3 +111,46 @@ unsafe extern "C" fn visit(
         0
     }
 }
+
+static PIPE: OnceLock<[i32; 2]> = OnceLock::new();
+pub(super) fn prepare() {
+    PIPE.get_or_init(|| {
+        let mut fds = [-1; 2];
+        // SAFETY: pipe2 initializes both descriptors on success. Process-lifetime, single crash reader.
+        unsafe {
+            libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC);
+        }
+        fds
+    });
+}
+pub(super) unsafe fn pair(fp: u64) -> Option<[u64; 2]> {
+    let &[read, write] = PIPE.get()?;
+    let mut words = [0u64; 2];
+    // SAFETY: kernel checks the source address, destination is two initialized words.
+    unsafe {
+        (libc::write(write, fp as *const _, 16) == 16
+            && libc::read(read, words.as_mut_ptr().cast(), 16) == 16)
+            .then_some(words)
+    }
+}
+pub(super) unsafe fn registers(uc: *mut c_void, _fault: u64) -> Registers {
+    // SAFETY: kernel supplies a live ucontext_t to SA_SIGINFO.
+    let m = unsafe { &(*uc.cast::<libc::ucontext_t>()).uc_mcontext };
+    #[cfg(target_arch = "x86_64")]
+    let (pc, lr, fp, low) = (
+        m.gregs[libc::REG_RIP as usize] as u64,
+        0,
+        m.gregs[libc::REG_RBP as usize] as u64,
+        m.gregs[libc::REG_RSP as usize] as u64,
+    );
+    #[cfg(target_arch = "aarch64")]
+    let (pc, lr, fp, low) = (m.pc, m.regs[30], m.regs[29], m.sp);
+    Registers {
+        pc,
+        lr,
+        fp,
+        low,
+        high: low.saturating_add(1 << 20),
+        overflow: false,
+    }
+}

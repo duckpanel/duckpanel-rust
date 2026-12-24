@@ -82,6 +82,11 @@ pub struct Options {
     #[doc(hidden)]
     pub monotonic_clock: Option<MonotonicClock>,
     pub capture_errors: bool,
+    /// Catch native crashes (bad memory access, abort, illegal instruction,
+    /// stack overflow) with a process-wide signal handler and send each one on
+    /// the next launch. `None` and `Some(false)` install nothing. Only the first
+    /// client in a process installs it. macOS and Linux.
+    pub native_crashes: Option<bool>,
     pub environment: Option<String>,
     /// Receives the URL, method and default endpoint name. Return None to omit the call.
     pub network_name: Option<NetworkName>,
@@ -115,6 +120,7 @@ impl Default for Options {
             before_attachment: None,
             log_writer: None,
             capture_errors: false,
+            native_crashes: None,
             environment: None,
             network_name: None,
             before_send: None,
@@ -192,11 +198,14 @@ impl Session {
             last: time,
         }
     }
-    fn touch(&mut self, time: i64) {
-        if time.saturating_sub(self.last) > 30 * 60 * 1000 {
+    /// True when the session was renewed.
+    fn touch(&mut self, time: i64) -> bool {
+        let renew = time.saturating_sub(self.last) > 30 * 60 * 1000;
+        if renew {
             *self = Self::new(time);
         }
         self.last = time;
+        renew
     }
 }
 enum Snapshot {
@@ -205,6 +214,8 @@ enum Snapshot {
 }
 
 struct State {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    native: Option<crate::native::Owner>,
     waiting: Option<attachments::Waiting>,
     last_shot: Option<f64>,
     watch_frames: bool,
@@ -435,6 +446,8 @@ impl Client {
                 watch_frames: false,
                 summary_deadline: None,
                 timers: Vec::new(),
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                native: None,
                 session: Session::new(now()),
                 trail_epoch: 0,
                 trail: Default::default(),
@@ -458,6 +471,8 @@ impl Client {
         if shared.options.capture_errors {
             errors::install(&shared);
         }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        shared.recover_native();
         let worker = shared.clone();
         if thread::Builder::new()
             .spawn(move || worker.run(transport))
@@ -733,6 +748,7 @@ impl Client {
                     perf.window = Default::default();
                     s.summary_deadline = None;
                 }
+                let changed = s.opted_out != out;
                 s.opted_out = out;
                 shared.opted_out.store(out, Ordering::Release);
                 s.queue.consent_out = Some(out);
@@ -744,6 +760,10 @@ impl Client {
                     s.timers.clear();
                     s.queue.clear_work();
                     s.deadline = None;
+                }
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if changed || out {
+                    return shared.restart_native(s, true);
                 }
                 Ok(())
             },
@@ -762,6 +782,9 @@ impl Client {
                 s.session = Session::new(now());
                 s.trail.clear();
                 s.trail_epoch = s.trail_epoch.wrapping_add(1);
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                return self.shared().restart_native(s, false);
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 Ok(())
             },
         )
@@ -787,6 +810,8 @@ impl Client {
         drop(perf);
         if !state.opted_out {
             state.push_crumb(serde_json::json!({"t":now(),"kind":"screen","message":name}));
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            shared.publish_native(&state);
         }
     }
 
@@ -929,6 +954,8 @@ impl Client {
         crumb["data"] = Value::Object(caller);
         errors::fit_crumb(&mut crumb);
         state.push_crumb(crumb);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.shared().publish_native(state);
         self.shared().deliver_event(state, event, props, ttl, time)
     }
 
@@ -950,6 +977,11 @@ impl Client {
 }
 impl Drop for Handle {
     fn drop(&mut self) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.0.stop_native(
+            &mut self.0.state.lock().unwrap_or_else(|e| e.into_inner()),
+            false,
+        );
         self.0.flush(true);
     }
 }
@@ -982,6 +1014,11 @@ impl Shared {
             }
         }
         if !summary {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if state.session.touch(time) {
+                self.publish_native(state);
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             state.session.touch(time);
             props.insert("$session_id".into(), state.session.id.clone().into());
         }
@@ -1202,6 +1239,8 @@ impl Shared {
     }
     fn run(&self, transport: Transport) {
         let mut state = self.state.lock().unwrap();
+        #[cfg(target_os = "linux")]
+        let mut refresh = Instant::now();
         let mut prefer_upload = false;
         while !state.stopped {
             #[cfg(test)]
@@ -1217,6 +1256,20 @@ impl Shared {
                 state = self.state.lock().unwrap();
                 continue;
             }
+            // Linux has no load callback: rescan the loaded modules at most
+            // once a second while the crash handler is installed.
+            #[cfg(target_os = "linux")]
+            if state.native.is_some() && now >= refresh {
+                refresh = now + Duration::from_secs(1);
+                drop(state);
+                crate::native::refresh();
+                state = self.state.lock().unwrap();
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            let scan = state.native.as_ref().map(|_| refresh);
+            #[cfg(not(target_os = "linux"))]
+            let scan: Option<Instant> = None;
             let picture = state.waiting.as_ref().map(|w| w.deadline);
             if picture.is_some_and(|t| t <= now) {
                 self.finish_picture(&mut state, None);
@@ -1298,6 +1351,7 @@ impl Shared {
                 .map(|b| b.due)
                 .chain(attachment)
                 .chain(picture)
+                .chain(scan)
                 .chain(poll_frames.then(|| now + Duration::from_secs(1)))
                 .chain(state.summary_deadline)
                 .chain(state.deadline)

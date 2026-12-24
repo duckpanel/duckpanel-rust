@@ -61,3 +61,21 @@ fn elf_notes() {
         Some(&[1, 2][..])
     );
 }
+
+#[test]
+fn details_read_without_lock() {
+    let table = Table::new();
+    let image = Details::new(Path::new("/a/b/image"), &[7; 16], "arm64", true);
+    table.append(10, 20, image);
+    // A writer holding the lock does not block the signal-handler reader.
+    let _writer = table.writer.lock().unwrap();
+    let (base, d) = table.details(0).unwrap();
+    assert_eq!(base, 10);
+    assert_eq!(&d.name[..d.name_len], b"image");
+    assert_eq!(&d.id[..d.id_len], &[7; 16]);
+    assert!(d.in_app && d.arm64);
+    assert!(table.details(1).is_none());
+    // An odd generation means a rewrite is in progress: discard.
+    table.version.fetch_add(1, SeqCst);
+    assert!(table.details(0).is_none());
+}

@@ -30,6 +30,9 @@ pub(crate) struct Writes {
 }
 pub struct Store(PathBuf, AtomicBool, #[cfg(test)] pub(crate) Writes);
 impl Store {
+    pub(crate) fn sidecar(&self, ext: &str) -> PathBuf {
+        self.0.with_extension(ext)
+    }
     pub fn open(directory: Option<PathBuf>, key: &str) -> io::Result<Self> {
         let dir = directory
             .or_else(|| data_dir().map(|d| d.join("duckpanel")))

@@ -25,3 +25,9 @@ url = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# A custom harness: one crash case overflows the process's main thread, and
+# libtest runs every test on a thread of its own.
+[[test]]
+name = "native_crashes"
+harness = false

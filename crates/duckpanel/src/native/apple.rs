@@ -76,9 +76,6 @@ extern "C" fn add(header: *const mach_header, _: isize) {
             return;
         }
         let path = Path::new(OsStr::from_bytes(CStr::from_ptr(fname).to_bytes()));
-        // Serialize publication even if two loader callbacks overlap.
-        static WRITE: Mutex<()> = Mutex::new(());
-        let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
         append(
             header as u64,
             header as u64 + size,
@@ -95,3 +92,63 @@ pub(crate) fn load_test_library(path: &CStr) {
     // SAFETY: path is NUL-terminated. Keep the handle open for the test process.
     assert!(!unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW) }.is_null());
 }
+
+// Darwin ucontext64 prefix and machine state (exception state precedes thread state).
+#[repr(C)]
+struct Context {
+    on_stack: i32,
+    mask: libc::sigset_t,
+    stack: libc::stack_t,
+    link: *mut Context,
+    size: usize,
+    machine: *const Machine,
+}
+#[repr(C)]
+struct Machine {
+    exception: [u64; 2],
+    #[cfg(target_arch = "aarch64")]
+    x: [u64; 29],
+    #[cfg(target_arch = "aarch64")]
+    fp: u64,
+    #[cfg(target_arch = "aarch64")]
+    lr: u64,
+    #[cfg(target_arch = "aarch64")]
+    sp: u64,
+    #[cfg(target_arch = "x86_64")]
+    general: [u64; 6],
+    #[cfg(target_arch = "x86_64")]
+    fp: u64,
+    #[cfg(target_arch = "x86_64")]
+    sp: u64,
+    #[cfg(target_arch = "x86_64")]
+    extended: [u64; 8],
+    pc: u64,
+}
+pub(super) unsafe fn registers(uc: *mut libc::c_void, fault: u64) -> Registers {
+    // SAFETY: SA_SIGINFO supplies Darwin's live context for this thread.
+    unsafe {
+        let m = &*(*uc.cast::<Context>()).machine;
+        let t = libc::pthread_self();
+        let high = libc::pthread_get_stackaddr_np(t) as u64;
+        let low = high.saturating_sub(libc::pthread_get_stacksize_np(t) as u64);
+        Registers {
+            pc: m.pc,
+            fp: m.fp,
+            low,
+            high,
+            // The guard page lies below a std::thread's reported stack, but is
+            // the lowest page of the main thread's. Frames up to 64 KiB may
+            // skip past it.
+            overflow: fault >= low.saturating_sub(65536) && fault < low.saturating_add(16384),
+            #[cfg(target_arch = "aarch64")]
+            lr: m.lr,
+            #[cfg(target_arch = "x86_64")]
+            lr: 0,
+        }
+    }
+}
+pub(super) unsafe fn pair(fp: u64) -> Option<[u64; 2]> {
+    // SAFETY: caller checked alignment and both words against the current stack bounds.
+    unsafe { Some((fp as *const [u64; 2]).read()) }
+}
+pub(super) fn prepare() {}

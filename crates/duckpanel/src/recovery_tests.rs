@@ -1,0 +1,203 @@
+use super::*;
+use crate::delivery_tests::Server;
+use std::{fs, path::PathBuf};
+
+const TIME: u64 = 1_700_000_000_123;
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn record(version: &str, overflow: u64, context: &str) -> Vec<u8> {
+    let n = |v: u64| format!("{v:016x} ");
+    format!(
+        "duckpanel-native {version}\n{}{}{}{}{}\n{context}\nF{}{}\nF{}{}\nM{}{}{}{}{}:{}\n.\n",
+        n(libc::SIGSEGV as u64),
+        n(2),
+        n(8),
+        n(TIME),
+        n(overflow),
+        n(0x1_0000_1234),
+        n(7),
+        n(0x1_0000_0042),
+        n(7),
+        n(7),
+        n(0x1_0000_0000),
+        n(1),
+        n(1),
+        hex(b"game"),
+        hex(&[0xab; 16]),
+    )
+    .into_bytes()
+}
+const CONTEXT: &str = r#"{"$screen_name":"Play","$session_id":"s1","$app_version":"2.0","$release":"r1","$trail":[{"t":1,"kind":"screen","message":"Play"}]}"#;
+
+#[test]
+fn parses_a_record() {
+    let (time, p) = parse(&record("1", 0, CONTEXT)).unwrap();
+    assert_eq!(time, TIME as i64);
+    assert_eq!(p["$error_type"], "SIGSEGV");
+    assert_eq!(p["$error_message"], "Invalid memory access");
+    assert_eq!(p["$mechanism"], "signal");
+    assert_eq!(
+        (&p["$handled"], &p["$fatal"]),
+        (&json!(false), &json!(true))
+    );
+    assert_eq!(p["$screen_name"], "Play");
+    assert_eq!(p["$session_id"], "s1");
+    assert_eq!(p["$app_version"], "2.0");
+    assert_eq!(p["$release"], "r1");
+    assert_eq!(p["$trail"][0]["message"], "Play");
+    assert_eq!(
+        p["$frames"],
+        json!([
+            {"kind":"native","addr":"0x100001234","module":0,"in_app":true},
+            {"kind":"native","addr":"0x100000042","module":0,"in_app":true}
+        ])
+    );
+    let id = if cfg!(target_os = "macos") {
+        "abababab-abab-abab-abab-abababababab".to_owned()
+    } else {
+        "ab".repeat(16)
+    };
+    assert_eq!(
+        p["$modules"],
+        json!([{"name":"game","base":"0x100000000","debug_id":id,"arch":"arm64"}])
+    );
+    let (_, p) = parse(&record("1", 1, CONTEXT)).unwrap();
+    assert_eq!(p["$error_message"], "Stack overflow");
+}
+
+#[test]
+fn missing_context_gives_an_empty_trail() {
+    for context in ["", "{", r#"{"$trail":5,"$screen_name":3}"#] {
+        let (_, p) = parse(&record("1", 0, context)).unwrap();
+        assert_eq!(p["$trail"], json!([]));
+        assert!(!p.contains_key("$screen_name"));
+    }
+}
+
+#[test]
+fn rejects_bad_records() {
+    let good = record("1", 0, CONTEXT);
+    let mut magic = good.clone();
+    magic[0] = b'D';
+    let mut flag = good.clone();
+    let at = good.iter().position(|b| *b == b'\n').unwrap() + 1 + 4 * 17 + 15;
+    flag[at] = b'2';
+    for bad in [
+        vec![],
+        magic,
+        record("2", 0, CONTEXT),
+        good[..good.len() - 2].to_vec(),
+        good[..good.len() / 2].to_vec(),
+        flag,
+        vec![0xff; 64],
+    ] {
+        assert!(parse(&bad).is_none());
+    }
+}
+
+#[test]
+fn context_keeps_the_newest_crumbs_that_fit() {
+    let crumb = |i: usize, data: usize| json!({"t":i,"kind":"custom","message":format!("c{i}"),"data":{"x":"y".repeat(data)}});
+    let mut trail: std::collections::VecDeque<_> = (0..100).map(|i| crumb(i, 200)).collect();
+    trail.push_back(crumb(100, 600));
+    let p = Properties::from_iter([("$screen_name".into(), json!("Play"))]);
+    let bytes = context(p, &trail);
+    assert!(bytes.len() <= native::LIMIT);
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["$screen_name"], "Play");
+    let kept = v["$trail"].as_array().unwrap();
+    assert!(kept.len() > 10 && kept.len() < 100);
+    assert_eq!(kept.last().unwrap()["message"], "c100");
+    assert!(kept.last().unwrap().get("data").is_none());
+    assert_eq!(kept[kept.len() - 2]["message"], "c99");
+    assert!(kept[kept.len() - 2].get("data").is_some());
+}
+
+#[test]
+fn one_owner_per_process() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir_all(&dir).unwrap();
+    let first = native::install(&dir.join("a.native"), b"{}").unwrap();
+    assert!(native::install(&dir.join("b.native"), b"{}").is_err());
+    assert!(!dir.join("b.native").exists());
+    drop(first);
+    drop(native::install(&dir.join("b.native"), b"{}").unwrap());
+    assert!(native::install(&dir.join("missing/c.native"), b"{}").is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn store_path(server: &Server) -> PathBuf {
+    Store::open(server.options.storage_directory.clone(), "a&b")
+        .unwrap()
+        .sidecar("native")
+}
+fn errors_queued(c: &Client) -> usize {
+    let s = c.shared().state.lock().unwrap();
+    assert!(s.queue.outbox.is_empty());
+    s.queue
+        .pending
+        .iter()
+        .filter(|e| e.event == "$error")
+        .count()
+}
+
+#[test]
+fn sends_a_record_once_and_deletes_both_files() {
+    let mut server = Server::new();
+    server.options.flush_interval = std::time::Duration::from_millis(10);
+    let path = store_path(&server);
+    fs::write(&path, record("1", 0, CONTEXT)).unwrap();
+    fs::write(path.with_extension("hang"), "{}").unwrap();
+    let client = server.client();
+    assert!(!path.exists() && !path.with_extension("hang").exists());
+    let (mut socket, body) = server.request();
+    std::io::Write::write_all(
+        &mut socket,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .unwrap();
+    let body: Value = serde_json::from_reader(flate2::read::GzDecoder::new(&body[..])).unwrap();
+    let errors: Vec<_> = body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == "$error")
+        .collect();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["time"], TIME);
+    let p = &errors[0]["props"];
+    assert_eq!(p["$error_type"], "SIGSEGV");
+    assert_eq!(p["$mechanism"], "signal");
+    assert_eq!(p["$session_id"], "s1");
+    assert_eq!(p["$modules"][0]["name"], "game");
+    assert!(p.get("$attachments").is_none());
+    drop(client);
+}
+
+#[test]
+fn bad_or_empty_records_are_deleted_unsent() {
+    for bytes in [b"duckpanel-native 2\n".to_vec(), b"junk".to_vec(), vec![]] {
+        let server = Server::new();
+        let path = store_path(&server);
+        fs::write(&path, bytes).unwrap();
+        let client = server.client();
+        assert!(!path.exists());
+        assert_eq!(errors_queued(&client), 0);
+    }
+}
+
+#[test]
+fn opted_out_deletes_both_files_unread() {
+    let mut server = Server::new();
+    server.options.opt_out_by_default = true;
+    let path = store_path(&server);
+    fs::write(&path, record("1", 0, CONTEXT)).unwrap();
+    fs::write(path.with_extension("hang"), "{}").unwrap();
+    let client = server.client();
+    assert!(!path.exists() && !path.with_extension("hang").exists());
+    assert_eq!(errors_queued(&client), 0);
+}

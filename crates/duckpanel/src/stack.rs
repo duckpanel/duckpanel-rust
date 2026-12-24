@@ -18,6 +18,13 @@ pub(super) fn build_with(
     addresses: &[u64],
     lookup: impl Fn(u64) -> Option<(usize, native::ModuleInfo)>,
 ) -> (Vec<Value>, Vec<Value>) {
+    build_resolved(addresses, lookup, |addr, _| native::function_name(addr))
+}
+pub(crate) fn build_resolved(
+    addresses: &[u64],
+    lookup: impl Fn(u64) -> Option<(usize, native::ModuleInfo)>,
+    resolve: impl Fn(u64, &native::ModuleInfo) -> Option<String>,
+) -> (Vec<Value>, Vec<Value>) {
     let mut frames = Vec::new();
     let mut modules = Vec::new();
     let mut slots = Vec::new();
@@ -34,7 +41,7 @@ pub(super) fn build_with(
             }
             let mut entry =
                 json!({"name":info.name,"base":format!("{:#x}",info.base),"arch":info.arch});
-            if let Some(id) = info.debug_id {
+            if let Some(id) = &info.debug_id {
                 entry["debug_id"] = json!(id);
             }
             let mut size = entry.to_string().len();
@@ -53,10 +60,7 @@ pub(super) fn build_with(
             modules.len() - 1
         };
         let mut frame = json!({"kind":"native","addr":format!("{addr:#x}"),"module":index,"in_app":info.in_app});
-        if let Some(name) = (!info.in_app)
-            .then(|| native::function_name(addr))
-            .flatten()
-        {
+        if let Some(name) = (!info.in_app).then(|| resolve(addr, &info)).flatten() {
             frame["function"] = json!(name);
         }
         frames.push(frame);

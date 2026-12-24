@@ -358,6 +358,10 @@ pub(super) fn install(shared: &Arc<Shared>) {
         let _guard = PANIC_HOOK_LOCK.lock().unwrap();
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            // A panic that cannot unwind aborts right after this hook: the
+            // native handler must not report that SIGABRT as a second crash.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            crate::native::note_panic();
             if CAPTURING
                 .try_with(|flag| !flag.replace(true))
                 .unwrap_or(false)
@@ -370,6 +374,8 @@ pub(super) fn install(shared: &Arc<Shared>) {
                 let _ = CAPTURING.try_with(|flag| flag.set(false));
             }
             previous(info);
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            crate::native::note_panic();
         }));
     });
 }
@@ -527,6 +533,7 @@ fn capture_panic(shared: &Shared, info: &std::panic::PanicHookInfo<'_>) -> Optio
         ttl_days: shared.ttl.map(|t| t.event_days(time)),
     };
     store.append(shared.next_seq(), &event).ok()?;
+    let _ = std::fs::remove_file(store.sidecar("hang"));
     journal.fatal.push_back(event);
     if journal.fatal.len() > opts.max_queued_events {
         journal.fatal.pop_front();
@@ -597,3 +604,7 @@ pub(super) fn build_report(
     };
     Some((p, key))
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "recovery.rs"]
+mod recovery;

@@ -1,8 +1,8 @@
 #![deny(unsafe_code)]
-#[cfg(unix)]
-#[allow(unsafe_code, dead_code)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(unsafe_code)]
 mod native;
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(dead_code)]
 mod stack;
 pub const SDK_NAME: &str = "rust";
@@ -114,3 +114,10 @@ pub use pixels::{Rect, Regions, encode_screenshot};
 
 #[cfg(all(test, target_os = "macos"))]
 mod native_tests;
+
+#[cfg(all(debug_assertions, any(target_os = "macos", target_os = "linux")))]
+#[doc(hidden)]
+pub use native::fault_after_record;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[doc(hidden)]
+pub use native::trigger_crash;

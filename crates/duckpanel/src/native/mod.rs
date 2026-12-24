@@ -4,7 +4,7 @@ use std::{
     path::Path,
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering::*},
+        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::*},
     },
 };
 
@@ -15,6 +15,7 @@ mod linux;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use apple::load_test_library;
 
+#[derive(Clone)]
 pub(crate) struct ModuleInfo {
     pub name: String,
     pub base: u64,
@@ -28,19 +29,26 @@ struct Details {
     name_len: usize,
     id: [u8; 32],
     id_len: usize,
-    arch: &'static str,
+    arm64: bool,
     in_app: bool,
 }
+// name, id, name_len, id_len, in_app, arm64
+const DETAILS: usize = 64 + 32 + 4;
 
-// Only the atomic range is needed by the signal handler. A zero end marks a dead image.
+// The signal handler reads slots without a lock. Details are plain bytes
+// under the table's generation (a seqlock); they are atomics only so that a
+// read racing a rewrite, which the generation check then discards, is not a
+// data race. A zero end marks a dead image.
 struct Slot {
     base: AtomicU64,
     end: AtomicU64,
-    details: Mutex<Option<Details>>,
+    details: [AtomicU8; DETAILS],
 }
 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 mod elf;
 struct Table {
+    // Serialises writers (normal context only); readers never take it.
+    writer: Mutex<()>,
     slots: [Slot; 1024],
     count: AtomicUsize,
     version: AtomicUsize,
@@ -49,11 +57,12 @@ static TABLE: Table = Table::new();
 impl Table {
     const fn new() -> Self {
         Self {
+            writer: Mutex::new(()),
             slots: [const {
                 Slot {
                     base: AtomicU64::new(0),
                     end: AtomicU64::new(0),
-                    details: Mutex::new(None),
+                    details: [const { AtomicU8::new(0) }; DETAILS],
                 }
             }; 1024],
             count: AtomicUsize::new(0),
@@ -104,16 +113,20 @@ impl Details {
             id: [0; 32],
             id_len: if id.len() <= 32 { id.len() } else { 0 },
             in_app,
-            arch,
+            arm64: arch == "arm64",
         };
         d.name[..d.name_len].copy_from_slice(&name[..d.name_len]);
         d.id[..d.id_len].copy_from_slice(&id[..d.id_len]);
         d
     }
+    fn arch(&self) -> &'static str {
+        if self.arm64 { "arm64" } else { "x86_64" }
+    }
 }
 impl Table {
     #[cfg(target_os = "macos")]
     fn remove(&self, base: u64) {
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         for slot in self.slots.iter().take(self.count.load(Acquire)) {
             if slot.base.load(Acquire) == base {
                 slot.end.store(0, SeqCst);
@@ -121,6 +134,7 @@ impl Table {
         }
     }
     fn append(&self, base: u64, end: u64, d: Details) {
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let count = self.count.load(Acquire);
         #[cfg(target_os = "macos")]
         let index = self.slots[..count]
@@ -132,14 +146,21 @@ impl Table {
         let Some(slot) = self.slots.get(index) else {
             return;
         };
-        let mut details = slot.details.lock().unwrap_or_else(|e| e.into_inner());
-        // A dead slot keeps end == 0 until the new base and details are ready.
-        // The odd generation also invalidates readers that saw the old base
-        // before removal and might otherwise pair it with the new end.
+        // A slot below count is rewritten under an odd generation, so readers
+        // discard what they copy meanwhile. A new slot is invisible until
+        // count is raised after it is complete.
         if index < count {
             self.version.fetch_add(1, SeqCst);
         }
-        *details = Some(d);
+        let bytes = d.name.into_iter().chain(d.id).chain([
+            d.name_len as u8,
+            d.id_len as u8,
+            d.in_app as u8,
+            d.arm64 as u8,
+        ]);
+        for (dst, b) in slot.details.iter().zip(bytes) {
+            dst.store(b, SeqCst);
+        }
         slot.base.store(base, SeqCst);
         slot.end.store(end, SeqCst);
         if index < count {
@@ -160,6 +181,37 @@ impl Table {
         }
         found
     }
+    // Lock-free and allocation-free: safe inside the signal handler.
+    fn details(&self, index: usize) -> Option<(u64, Details)> {
+        let version = self.version.load(SeqCst);
+        if index >= self.count.load(SeqCst) {
+            return None;
+        }
+        let s = self.slots.get(index)?;
+        let mut bytes = [0u8; DETAILS];
+        for (dst, src) in bytes.iter_mut().zip(&s.details) {
+            *dst = src.load(SeqCst);
+        }
+        let base = s.base.load(SeqCst);
+        let alive = s.end.load(SeqCst) != 0;
+        if !alive || version % 2 != 0 || version != self.version.load(SeqCst) {
+            return None;
+        }
+        let (name, rest) = bytes.split_first_chunk::<64>()?;
+        let (id, rest) = rest.split_first_chunk::<32>()?;
+        let &[name_len, id_len, in_app, arm64] = rest else {
+            return None;
+        };
+        let d = Details {
+            name: *name,
+            name_len: usize::from(name_len).min(63),
+            id: *id,
+            id_len: usize::from(id_len).min(32),
+            in_app: in_app != 0,
+            arm64: arm64 != 0,
+        };
+        Some((base, d))
+    }
 }
 pub(crate) fn generation() -> usize {
     TABLE.version.load(SeqCst)
@@ -167,19 +219,11 @@ pub(crate) fn generation() -> usize {
 pub(crate) fn find(addr: u64) -> Option<usize> {
     TABLE.find(addr)
 }
-
+fn details(index: usize) -> Option<(u64, Details)> {
+    TABLE.details(index)
+}
 pub(crate) fn module(index: usize) -> Option<ModuleInfo> {
-    let version = generation();
-    let s = TABLE.slots.get(index)?;
-    let guard = s.details.lock().ok()?;
-    let d = guard.as_ref()?;
-    let base = s.base.load(SeqCst);
-    if index >= TABLE.count.load(SeqCst) || s.end.load(SeqCst) == 0 {
-        return None;
-    }
-    if version % 2 != 0 || version != generation() {
-        return None;
-    }
+    let (base, d) = details(index)?;
     let mut name = String::from_utf8_lossy(&d.name[..d.name_len]).into_owned();
     while name.len() > 63 {
         name.pop();
@@ -188,7 +232,7 @@ pub(crate) fn module(index: usize) -> Option<ModuleInfo> {
         name,
         base,
         debug_id: format_id(&d.id[..d.id_len], cfg!(target_os = "macos")),
-        arch: d.arch,
+        arch: d.arch(),
         in_app: d.in_app,
     })
 }
@@ -226,3 +270,25 @@ pub(crate) fn function_name(addr: u64) -> Option<String> {
 #[cfg(all(test, target_os = "macos"))]
 #[path = "../table_tests.rs"]
 mod table_tests;
+
+#[cfg(target_os = "macos")]
+use apple as platform;
+#[cfg(target_os = "linux")]
+use linux as platform;
+mod signal;
+#[cfg(debug_assertions)]
+pub use signal::fault_after_record;
+pub use signal::trigger_crash;
+pub(crate) use signal::{LIMIT, MAGIC, Owner, install, note_panic, publish};
+
+// The interrupted thread's registers and stack bounds, read in the handler.
+#[derive(Default)]
+struct Registers {
+    pc: u64,
+    lr: u64,
+    fp: u64,
+    low: u64,
+    high: u64,
+    // macOS: the fault address is in the guard area below the stack.
+    overflow: bool,
+}
