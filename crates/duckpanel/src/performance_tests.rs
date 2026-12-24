@@ -754,7 +754,7 @@ fn request_names() {
     }));
     let c = Client::new("k", opts).unwrap();
     c.record_request(&own, "GET", 10., Some(200));
-    for path in ["drop", "rename", "keep", "empty", "panic"] {
+    for path in ["drop", "rename", "keep", "empty"] {
         c.record_request(
             &format!("https://api.example.com/{path}/1"),
             "GET",
@@ -762,10 +762,16 @@ fn request_names() {
             Some(200),
         );
     }
+    assert_eq!(
+        *p.warnings.lock().unwrap(),
+        ["duckpanel: empty network_name result; using default"]
+    );
+    p.warnings(1);
+    c.record_request("https://api.example.com/panic/1", "GET", 10., Some(200));
+    p.warnings(0);
     p.advance(60000.);
     c.run_due();
     assert_eq!(calls.load(Ordering::Relaxed), 5);
-    p.warnings(1);
     let events = pending(&c);
     assert_eq!(events.len(), 3);
     assert_eq!(events[0].props["$endpoint"], "renamed");
@@ -815,4 +821,35 @@ fn call_timer_counts_only_completed_calls() {
         events[0].props["$buckets"],
         json!([0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
     );
+}
+
+#[test]
+fn network_name_panic_is_not_a_crash() {
+    // Isolate the process-wide panic hook.
+    const CHILD: &str = "DUCKPANEL_NETWORK_PANIC_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("network_name_panic_is_not_a_crash")
+                .env(CHILD, "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let p = Probe::default();
+    let mut opts = p.options();
+    opts.capture_errors = true;
+    opts.network_name = Some(Arc::new(|_, _, _| panic!("callback")));
+    let c = Client::new("k", opts).unwrap();
+    c.record_request("https://api.example.com/1", "GET", 10., Some(200));
+    p.advance(60000.);
+    c.run_due();
+    assert!(pending(&c).is_empty());
+    let store = c.shared().store.as_ref().unwrap();
+    let saved = || store.load(&|s| panic!("{s}")).unwrap().pending;
+    assert!(saved().is_empty(), "callback panic saved as a crash");
+    assert!(std::panic::catch_unwind(|| panic!("application")).is_err());
+    assert_eq!(saved()[0].props["$error_message"], "application");
 }

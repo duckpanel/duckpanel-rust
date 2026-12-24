@@ -275,6 +275,18 @@ impl Client {
 #[path = "error_tests.rs"]
 mod tests;
 
+pub(super) fn network_name(callback: impl FnOnce() -> Option<String>) -> Option<String> {
+    CAPTURING
+        .try_with(|flag| {
+            let previous = flag.replace(true);
+            let result = catch_unwind(AssertUnwindSafe(callback));
+            flag.set(previous);
+            result.ok().flatten()
+        })
+        .ok()
+        .flatten()
+}
+
 // Device and server hooks must each chain the hook installed by the other.
 pub(super) static PANIC_HOOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

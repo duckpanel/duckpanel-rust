@@ -536,9 +536,7 @@ impl Client {
             return;
         };
         if let Some(callback) = &options.network_name {
-            let Ok(Some(custom)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                callback(url, method, &name)
-            })) else {
+            let Some(custom) = errors::network_name(|| callback(url, method, &name)) else {
                 return;
             };
             if custom.is_empty() {
