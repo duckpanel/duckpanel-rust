@@ -13,6 +13,30 @@ use std::{
 pub type Properties = Map<String, Value>;
 type Logger = Arc<dyn Fn(&str) + Send + Sync>;
 type BeforeSend = Arc<dyn Fn(Properties) -> Option<Properties> + Send + Sync>;
+pub type MonotonicClock = Arc<dyn Fn() -> f64 + Send + Sync>;
+
+#[derive(Clone)]
+pub struct PerformanceOptions {
+    pub app_start: bool,
+    pub screen_load: bool,
+    pub web_vitals: bool,
+    pub hangs: bool,
+    pub frames: bool,
+    pub network: bool,
+}
+impl Default for PerformanceOptions {
+    fn default() -> Self {
+        Self {
+            app_start: true,
+            screen_load: true,
+            web_vitals: true,
+            hangs: true,
+            frames: true,
+            network: true,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Options {
     #[doc(hidden)]
@@ -24,6 +48,11 @@ pub struct Options {
     pub max_queued_events: usize,
     pub opt_out_by_default: bool,
     pub ttl: Option<Value>,
+    pub performance: PerformanceOptions,
+    pub performance_sample_rate: f64,
+    /// Monotonic milliseconds for tests.
+    #[doc(hidden)]
+    pub monotonic_clock: Option<MonotonicClock>,
     pub capture_errors: bool,
     pub environment: Option<String>,
     pub before_send: Option<BeforeSend>,
@@ -44,6 +73,9 @@ impl Default for Options {
             max_queued_events: 10000,
             opt_out_by_default: false,
             ttl: None,
+            performance: PerformanceOptions::default(),
+            performance_sample_rate: 1.0,
+            monotonic_clock: None,
             capture_errors: false,
             environment: None,
             before_send: None,
@@ -134,6 +166,7 @@ enum Snapshot {
 }
 
 struct State {
+    timers: Vec<(String, f64)>,
     session: Session,
     trail_epoch: u64,
     trail: std::collections::VecDeque<Value>,
@@ -164,6 +197,7 @@ struct Journal {
     identity: Option<String>,
 }
 struct Shared {
+    clock: MonotonicClock,
     seq: std::sync::atomic::AtomicU64,
     journal: Mutex<Journal>,
     auto: Properties,
@@ -231,7 +265,12 @@ impl Client {
         queue.limit(options.max_queued_events);
         let deadline = (!queue.pending.is_empty()).then(Instant::now);
         let transport = Transport::new(&options.endpoint, key, options.request_timeout);
+        let clock = options.monotonic_clock.take().unwrap_or_else(|| {
+            let start = Instant::now();
+            Arc::new(move || start.elapsed().as_secs_f64() * 1000.0)
+        });
         let shared = Arc::new(Shared {
+            clock,
             seq: std::sync::atomic::AtomicU64::new(queue.journal_seq),
             journal: Mutex::new(Journal {
                 fatal: Default::default(),
@@ -241,6 +280,7 @@ impl Client {
             auto: auto::properties(options.app_version.as_deref()),
             perf: Mutex::default(),
             state: Mutex::new(State {
+                timers: Vec::new(),
                 session: Session::new(now()),
                 trail_epoch: 0,
                 trail: Default::default(),
@@ -319,6 +359,7 @@ impl Client {
                 s.trail.clear();
                 s.trail_epoch = s.trail_epoch.wrapping_add(1);
                 if out {
+                    s.timers.clear();
                     s.queue.clear_work();
                     s.deadline = None;
                 }
@@ -416,6 +457,87 @@ impl Client {
             self.update(state, snapshot, f)
         }
     }
+    /// Starts a named timer, restarting it if already running. Up to 100 can run at once.
+    pub fn time(&self, name: &str) {
+        let shared = self.shared();
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.opted_out {
+            return;
+        }
+        let warning = if name.is_empty() || name.chars().nth(255).is_some() {
+            "duckpanel: timer name must contain 1 to 255 characters"
+        } else if let Some((_, start)) = state.timers.iter_mut().find(|(key, _)| key == name) {
+            *start = (shared.clock)();
+            "duckpanel: timer already running; restarted"
+        } else if state.timers.len() >= 100 {
+            "duckpanel: 100 timers already running"
+        } else {
+            state.timers.push((name.into(), (shared.clock)()));
+            return;
+        };
+        drop(state);
+        (shared.options.logger)(warning);
+    }
+
+    /// Stops a timer and reports its duration in milliseconds. Property names starting
+    /// with `$` are reserved. Timings over 24 hours are discarded.
+    pub fn time_end(&self, name: &str, props: Properties) {
+        self.active(Snapshot::Coalesce, |state| {
+            let index = state
+                .timers
+                .iter()
+                .position(|(key, _)| key == name)
+                .ok_or("duckpanel: timer not running")?;
+            let (name, start) = state.timers.remove(index);
+            let duration = ((self.shared().clock)() - start).round();
+            if !(0.0..=86_400_000.0).contains(&duration) {
+                return Err("duckpanel: duration outside 0 to 24 hours; timing dropped");
+            }
+            let fields = Properties::from_iter([
+                ("$name".into(), name.into()),
+                ("$duration_ms".into(), (duration as u64).into()),
+            ]);
+            self.queue_performance(state, "$timing", fields, props, false)
+        })
+    }
+
+    fn queue_performance(
+        &self,
+        state: &mut State,
+        event: &str,
+        fields: Properties,
+        caller: Properties,
+        summary: bool,
+    ) -> Result<(), &'static str> {
+        if state.opted_out {
+            return Ok(());
+        }
+        if caller.keys().any(|key| key.starts_with('$')) {
+            return Err("duckpanel: reserved property starting with $; performance event dropped");
+        }
+        let time = now();
+        let mut props = Properties::new();
+        for key in [
+            "$platform",
+            "$os",
+            "$os_version",
+            "$app_version",
+            "$device_model",
+        ] {
+            if let Some(value) = self.shared().auto.get(key) {
+                props.insert(key.into(), value.clone());
+            }
+        }
+        if !summary {
+            state.session.touch(time);
+            props.insert("$session_id".into(), state.session.id.clone().into());
+        }
+        props.extend(caller);
+        props.extend(fields);
+        crate::validation::validate_event(event, &props)?;
+        self.deliver_event(state, event, props, None, time)
+    }
+
     pub fn track(&self, event: &str, props: Properties, ttl: Option<Value>) {
         self.active(Snapshot::Coalesce, |s| self.enqueue(s, event, props, ttl))
     }
@@ -452,12 +574,23 @@ impl Client {
         ttl: Option<Value>,
         time: i64,
     ) -> Result<(), &'static str> {
-        let shared = self.shared();
-        let opts = &shared.options;
         let mut crumb = serde_json::json!({"t":time,"kind":"event","message":event});
         crumb["data"] = Value::Object(caller);
         errors::fit_crumb(&mut crumb);
         state.push_crumb(crumb);
+        self.deliver_event(state, event, props, ttl, time)
+    }
+
+    fn deliver_event(
+        &self,
+        state: &mut State,
+        event: &str,
+        props: Properties,
+        ttl: Option<Value>,
+        time: i64,
+    ) -> Result<(), &'static str> {
+        let shared = self.shared();
+        let opts = &shared.options;
         let per_call = ttl
             .filter(|_| !event.starts_with('$'))
             .map(|v| Ttl::validate(&v, time))
@@ -671,3 +804,7 @@ impl Client {
 
 #[path = "server.rs"]
 pub mod server;
+
+#[cfg(test)]
+#[path = "performance_tests.rs"]
+mod performance_tests;

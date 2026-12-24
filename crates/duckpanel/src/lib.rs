@@ -23,7 +23,9 @@ mod transport;
 mod ttl;
 mod validation;
 mod wire;
-pub use client::{Client, Options, Properties, StackFrame, current, init};
+pub use client::{
+    Client, MonotonicClock, Options, PerformanceOptions, Properties, StackFrame, current, init,
+};
 
 mod auto;
 
