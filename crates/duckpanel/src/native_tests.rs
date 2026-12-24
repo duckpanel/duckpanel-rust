@@ -187,6 +187,40 @@ fn hang_a(ready: &std::sync::mpsc::Sender<()>, go: &std::sync::mpsc::Receiver<()
     std::hint::black_box(());
 }
 
+// Blocks inside libc's qsort, in its comparator: the return into hang_q is
+// saved by libc, which signs it where the system uses pointer authentication.
+#[inline(never)]
+#[allow(unsafe_code)]
+fn hang_q(ready: &std::sync::mpsc::Sender<()>, go: &std::sync::mpsc::Receiver<()>) {
+    type Pair<'a> = (
+        &'a std::sync::mpsc::Sender<()>,
+        &'a std::sync::mpsc::Receiver<()>,
+    );
+    extern "C" fn wait(a: *const libc::c_void, _: *const libc::c_void) -> libc::c_int {
+        static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        // SAFETY: each element points at `pair`, alive during the sort.
+        let (ready, go) = unsafe { **a.cast::<*const Pair>() };
+        // No unwrap: a panic cannot unwind out of here and would abort the tests.
+        if FIRST.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let _ = ready.send(());
+            let _ = go.recv();
+        }
+        0
+    }
+    let pair: Pair = (ready, go);
+    let mut items = [&pair as *const Pair; 2];
+    // SAFETY: two pointer-sized elements; the comparator only reads them.
+    unsafe {
+        libc::qsort(
+            items.as_mut_ptr().cast(),
+            items.len(),
+            size_of::<*const Pair>(),
+            Some(wait),
+        )
+    };
+    std::hint::black_box(());
+}
+
 // A helper thread blocked in hang_a → hang_b → hang_c until released.
 struct Blocked {
     handle: native::ThreadHandle,
@@ -194,13 +228,16 @@ struct Blocked {
     thread: std::thread::JoinHandle<()>,
 }
 fn blocked() -> Blocked {
+    blocked_in(hang_a)
+}
+fn blocked_in(f: fn(&std::sync::mpsc::Sender<()>, &std::sync::mpsc::Receiver<()>)) -> Blocked {
     assert!(native::sampler_ready(|m| panic!("{m}")));
     let (ready, ready_rx) = std::sync::mpsc::channel();
     let (go, go_rx) = std::sync::mpsc::channel();
     let (handle_tx, handle_rx) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
         handle_tx.send(native::ThreadHandle::current()).unwrap();
-        hang_a(&ready, &go_rx);
+        f(&ready, &go_rx);
     });
     let handle = handle_rx.recv().unwrap();
     ready_rx.recv().unwrap();
@@ -229,6 +266,7 @@ fn name(addr: u64) -> String {
         ("hang_a", hang_a as *const () as u64),
         ("hang_b", hang_b as *const () as u64),
         ("hang_c", hang_c as *const () as u64),
+        ("hang_q", hang_q as *const () as u64),
     ];
     starts
         .into_iter()
@@ -252,6 +290,34 @@ fn samples_a_blocked_thread() {
     assert!(frames.iter().any(|f| f["in_app"] == true));
     assert!(!modules.is_empty());
     b.release();
+}
+
+#[test]
+fn samples_through_a_signed_frame() {
+    let b = blocked_in(hang_q);
+    let stack = native::sample(&b.handle).unwrap();
+    let names: Vec<_> = stack.addresses().iter().map(|a| name(*a)).collect();
+    assert!(names.iter().any(|n| n.contains("hang_q")), "{names:?}");
+    b.release();
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn strips_pointer_authentication_bits() {
+    let a = strips_pointer_authentication_bits as *const () as u64;
+    assert_eq!(native::strip(a), a);
+    #[cfg(target_os = "linux")]
+    // SAFETY: getauxval only reads the auxiliary vector.
+    let pac = cfg!(target_arch = "aarch64")
+        && unsafe { libc::getauxval(libc::AT_HWCAP) } & (1 << 30) != 0; // HWCAP_PACA
+    #[cfg(target_os = "macos")]
+    let pac = cfg!(target_arch = "aarch64");
+    if pac {
+        // Bits 52..54 are PAC bits under every user address size (39 to 52).
+        assert_eq!(native::strip(a | 0x0070_0000_0000_0000), a);
+    } else {
+        eprintln!("no pointer authentication here: strip checked on a clean address only");
+    }
 }
 
 // The macOS sampler suspends the thread and reads its state from the calling

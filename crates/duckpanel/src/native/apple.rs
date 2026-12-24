@@ -261,7 +261,7 @@ pub(super) fn sample(t: &Thread, buf: &mut [u64; 100]) -> Option<usize> {
                 len += 1;
             }
         };
-        push(r.pc & signal::MASK);
+        push(signal::strip(r.pc));
         signal::walk(&r, pair, push);
         Some(len)
     }

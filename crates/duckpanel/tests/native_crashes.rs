@@ -89,6 +89,19 @@ mod cases {
     pub extern "C" fn crash_here() -> ! {
         duckpanel::trigger_crash()
     }
+    // libc's qsort calls back into the app, which crashes: the frames in
+    // between are libc's, signed where the system uses pointer authentication.
+    #[inline(never)]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn sort_here() {
+        extern "C" fn compare(_: *const libc::c_void, _: *const libc::c_void) -> libc::c_int {
+            crash_here()
+        }
+        let mut items = [0u64; 2];
+        // SAFETY: two u64 elements; the comparator reads none of them.
+        unsafe { libc::qsort(items.as_mut_ptr().cast(), 2, 8, Some(compare)) };
+        std::hint::black_box(());
+    }
     #[inline(never)]
     fn overflow(n: usize) -> usize {
         let bytes = std::hint::black_box([0u8; 4096]);
@@ -222,6 +235,7 @@ mod cases {
             "thread" => {
                 thread::spawn(|| overflow(usize::MAX)).join().unwrap();
             }
+            "signed" => sort_here(),
             #[cfg(debug_assertions)]
             "fault" => duckpanel::fault_between_writes(),
             _ => {}
@@ -354,6 +368,7 @@ mod cases {
             "server",
             "failure",
             "next_out",
+            "signed",
         ];
         if cfg!(debug_assertions) {
             cases.push("fault");
@@ -421,6 +436,9 @@ mod cases {
             if case == "segv" {
                 check_segv(p);
             }
+            if case == "signed" {
+                check_signed(p);
+            }
             // The fault comes between the two writes: only frame 0 is saved.
             if case == "fault" {
                 assert_eq!(p["$frames"].as_array().unwrap().len(), 1);
@@ -457,14 +475,21 @@ mod cases {
                 .contains(id),
             "{id}"
         );
-        let hex = |v: &Value| {
-            u64::from_str_radix(v.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
-        };
+        assert!(inside(p, frame, "crash_here"));
+    }
+
+    fn hex(v: &Value) -> u64 {
+        u64::from_str_radix(v.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+    }
+
+    // Whether an in-app frame's address lies in the function `name`.
+    fn inside(p: &Value, frame: &Value, name: &str) -> bool {
+        let module = &p["$modules"][frame["module"].as_u64().unwrap() as usize];
         let offset = hex(&frame["addr"]) - hex(&module["base"]);
         #[cfg(target_os = "macos")]
-        assert_eq!(action::symbol(offset), "crash_here");
+        return action::symbol(offset) == name;
         // Linux executables keep their own symbols out of the dynamic table,
-        // so dladdr names none: look crash_here up in the full symbol table.
+        // so dladdr names none: look the function up in the full symbol table.
         #[cfg(target_os = "linux")]
         {
             let out = Command::new("readelf")
@@ -476,14 +501,37 @@ mod cases {
             let fields: Vec<_> = table
                 .lines()
                 .map(|l| l.split_whitespace().collect::<Vec<_>>())
-                .find(|f| f.len() == 8 && f[7] == "crash_here")
+                .find(|f| f.len() == 8 && f[7] == name)
                 .unwrap();
             let start = u64::from_str_radix(fields[1], 16).unwrap();
             let size = match fields[2].strip_prefix("0x") {
                 Some(h) => u64::from_str_radix(h, 16).unwrap(),
                 None => fields[2].parse().unwrap(),
             };
-            assert!((start..start + size).contains(&offset), "{offset:#x}");
+            (start..start + size).contains(&offset)
         }
+    }
+
+    // The stack goes on through libc's frames into sort_here, unsigned.
+    fn check_signed(p: &Value) {
+        let frames = p["$frames"].as_array().unwrap();
+        eprintln!("signed: {} frames", frames.len());
+        let libc = if cfg!(target_os = "macos") {
+            "libsystem_c.dylib"
+        } else {
+            "libc.so.6"
+        };
+        assert!(frames[1..].iter().any(|f| f["in_app"] == false
+            && p["$modules"][f["module"].as_u64().unwrap() as usize]["name"] == libc));
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["in_app"] == true && inside(p, f, "sort_here")),
+            "{frames:?}"
+        );
+        assert!(
+            frames.iter().all(|f| hex(&f["addr"]) < 1 << 56),
+            "{frames:?}"
+        );
     }
 }

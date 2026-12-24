@@ -284,6 +284,10 @@ mod signal;
 pub use signal::fault_between_writes;
 pub use signal::trigger_crash;
 pub(crate) use signal::{LIMIT, MAGIC, Owner, install, note_panic, publish};
+#[cfg(test)]
+pub(crate) fn strip(addr: u64) -> u64 {
+    signal::strip(addr)
+}
 
 // The interrupted thread's registers and stack bounds, read in the handler.
 #[derive(Default)]

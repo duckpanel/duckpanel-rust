@@ -254,7 +254,7 @@ extern "C" fn on_sample(_: i32, _: *mut libc::siginfo_t, uc: *mut c_void) {
                 len += 1;
             }
         };
-        push(r.pc & signal::MASK);
+        push(signal::strip(r.pc));
         signal::walk(&r, sample_pair, push);
         SAMPLE_LEN.store(len, SeqCst);
         *libc::__errno_location() = errno;

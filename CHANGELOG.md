@@ -5,6 +5,7 @@
 - Added `Options::native_crashes` for native crash reports on the next launch. The core defaults to `None` and requires `Some(true)`. Server clients never install a signal handler. Bevy and Tauri enable capture by default with `capture_errors`.
 - Added `Options::hang_error` (default 2 s, zero disables it). Bevy and Tauri report long hangs with a stack, non-fatal on recovery or fatal on the next launch if the app dies.
 - On supported macOS and Linux targets, debugger breaks no longer count as hangs. The SDK skips hang measurements and errors under a debugger.
+- Linux arm64: native crash and hang stacks no longer lose frames that return through pointer-authenticated code (for example glibc callbacks).
 - Adding these fields breaks `Options` literals that list every field. Add both fields or use `..Default::default()`.
 
 - Opt into error attachments with `attach_logs`, `attach_screenshot` and `attach_on`. Review them with `before_attachment`. Uploads require server approval. Panic logs are saved to disk for the next launch.

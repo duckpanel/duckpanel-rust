@@ -170,14 +170,14 @@ impl Drop for Owner {
 }
 
 /// The return addresses of the frame-pointer chain (on arm64 the lr first if
-/// it differs from the first walked one), at most 100, masked. Only words
+/// it differs from the first walked one), at most 100, stripped. Only words
 /// inside the stack bounds are read, through `read`. No allocation, no lock.
 pub(super) fn walk(
     r: &Registers,
     read: unsafe fn(u64) -> Option<[u64; 2]>,
     mut push: impl FnMut(u64),
 ) {
-    let mut lr = r.lr & MASK;
+    let mut lr = strip(r.lr);
     let mut fp = r.fp;
     for _ in 0..100 {
         if fp % 8 != 0 || fp < r.low || fp > r.high.saturating_sub(16) {
@@ -189,11 +189,11 @@ pub(super) fn walk(
             break;
         };
         // arm64: a leaf's return address is only in lr.
-        if lr != 0 && lr != ret & MASK {
+        if lr != 0 && lr != strip(ret) {
             push(lr)
         }
         lr = 0;
-        push(ret & MASK);
+        push(strip(ret));
         if next <= fp {
             break;
         }
@@ -211,12 +211,32 @@ struct Record<'a> {
     slots: [usize; 50],
     frames: usize,
 }
-// Pointer-authentication bits on arm64 macOS.
-pub(super) const MASK: u64 = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
-    (1 << 47) - 1
-} else {
-    u64::MAX
-};
+// The address without its pointer-authentication bits. macOS user space is
+// 47 bits on every Apple Silicon Mac, so a fixed mask is exact there.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(super) fn strip(addr: u64) -> u64 {
+    addr & ((1 << 47) - 1)
+}
+// Elsewhere the bits start at the address size, which varies by kernel and
+// device (39, 48, 52), so a fixed mask is wrong: xpaclri (hint #7) strips x30
+// by the CPU's own setup, and is a no-op on a CPU without PAC.
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+pub(super) fn strip(mut addr: u64) -> u64 {
+    // SAFETY: a hint on one register; no memory, stack or flags.
+    unsafe {
+        core::arch::asm!(
+            "hint #7",
+            inout("x30") addr,
+            options(pure, nomem, nostack, preserves_flags)
+        )
+    };
+    addr
+}
+// No pointer authentication.
+#[cfg(not(target_arch = "aarch64"))]
+pub(super) fn strip(addr: u64) -> u64 {
+    addr
+}
 impl Record<'_> {
     fn byte(&mut self, b: u8) {
         if let Some(out) = self.bytes.get_mut(self.len) {
@@ -264,7 +284,7 @@ impl Record<'_> {
         self.byte(b'\n');
         let start = self.len;
         let version = generation();
-        self.frame(r.pc & MASK);
+        self.frame(strip(r.pc));
         if !self.modules(0) || version != generation() {
             self.len = start;
             self.slots = [usize::MAX; 50];
