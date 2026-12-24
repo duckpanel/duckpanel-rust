@@ -300,3 +300,133 @@ fn missing_or_invalid_sample_preserves_queue() {
         c.opt_out();
     }
 }
+
+#[test]
+fn summary_window() {
+    let p = Probe::default();
+    let c = p.client();
+    c.register(Properties::from_iter([("plan".into(), json!(1))]));
+    p.advance(90000.);
+    assert!(c.summary_deadline().is_none());
+    c.record_frame(4.);
+    assert!(c.summary_deadline().is_some());
+    c.screen("home");
+    c.record_frame(17.5);
+    for status in [None, Some(404), Some(500), Some(599), Some(600)] {
+        c.record_call("api", "get", 5., status);
+    }
+    let id = {
+        let mut s = c.shared().state.lock().unwrap();
+        s.session.last = 0;
+        s.session.id.clone()
+    };
+    p.advance(59999.);
+    c.run_due();
+    assert!(pending(&c).is_empty());
+    p.advance(1.);
+    c.run_due();
+    assert!(c.summary_deadline().is_none());
+    let events = pending(&c);
+    assert_eq!(events.len(), 3);
+    for e in &events {
+        assert!(!e.props.contains_key("$session_id"));
+        assert!(!e.props.contains_key("plan"));
+        assert_eq!(e.ttl_days, Some(7));
+    }
+    assert_eq!(events[0].event, "$frame_stats");
+    assert_eq!(events[0].props["$scene"], "unknown");
+    assert_eq!(events[1].props["$scene"], "home");
+    assert_eq!(events[1].props["$buckets"][4], 1);
+    assert_eq!(events[2].event, "$network_stats");
+    let props = &events[2].props;
+    assert_eq!(props["$endpoint"], "api");
+    assert_eq!(props["$method"], "GET");
+    assert_eq!(props["$failed"], 3);
+    assert_eq!(props["$buckets"][0], 5);
+    let s = c.shared().state.lock().unwrap();
+    assert_eq!(s.session.id, id);
+    assert_eq!(s.session.last, 0);
+}
+
+#[test]
+fn summary_caps() {
+    let p = Probe::default();
+    let mut opts = p.options();
+    opts.flush_at = 100;
+    let c = Client::new("k", opts).unwrap();
+    for i in 0..11 {
+        c.screen(&i.to_string());
+        c.record_frame(1.);
+    }
+    for i in 0..51 {
+        c.record_call(&i.to_string(), "get", 1., None);
+    }
+    p.advance(60000.);
+    c.run_due();
+    let events = pending(&c);
+    assert_eq!(events.len(), 62);
+    for (i, e) in events[..10].iter().enumerate() {
+        assert_eq!(e.props["$scene"], i.to_string());
+    }
+    assert_eq!(events[10].props["$scene"], "other");
+    for (i, e) in events[11..61].iter().enumerate() {
+        assert_eq!(e.props["$endpoint"], i.to_string());
+    }
+    assert_eq!(events[61].props["$endpoint"], "other");
+    assert_eq!(events[61].props["$method"], "OTHER");
+}
+
+#[test]
+fn summary_consent_and_rollover() {
+    let p = Probe::default();
+    for rate in [0., 1.] {
+        let mut opts = p.options();
+        opts.performance_sample_rate = rate;
+        opts.performance.frames = rate == 0.;
+        opts.performance.network = rate == 0.;
+        let c = Client::new("k", opts).unwrap();
+        c.record_frame(1.);
+        c.record_call("api", "get", 1., None);
+        assert!(c.summary_deadline().is_none());
+    }
+    let c = p.client();
+    c.record_frame(1.);
+    c.opt_out();
+    c.record_call("api", "get", 1., None);
+    c.opt_in();
+    p.advance(60000.);
+    c.run_due();
+    assert!(pending(&c).is_empty());
+    c.record_frame(-1.);
+    c.record_call("api", "get", f64::NAN, None);
+    c.record_frame(f64::INFINITY);
+    p.warnings(3);
+    assert!(c.summary_deadline().is_none());
+    c.record_frame(1.);
+    c.reset();
+    p.advance(60000.);
+    c.record_frame(5.);
+    assert_eq!(pending(&c).len(), 1);
+    p.advance(60000.);
+    c.run_due();
+    assert_eq!(pending(&c)[1].props["$buckets"][1], 1);
+}
+
+#[test]
+fn summary_final_batches() {
+    for background in [true, false] {
+        let c = Probe::default().client();
+        let shared = c.0.0.clone();
+        c.record_frame(1.);
+        if background {
+            c.background();
+        } else {
+            drop(c);
+        }
+        let s = shared.state.lock().unwrap();
+        let bytes = &s.queue.outbox[0].body.bytes;
+        let batch: Value =
+            serde_json::from_reader(flate2::read::GzDecoder::new(bytes.as_slice())).unwrap();
+        assert_eq!(batch["events"][0]["event"], "$frame_stats");
+    }
+}

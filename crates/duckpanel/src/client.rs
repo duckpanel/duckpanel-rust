@@ -178,6 +178,7 @@ enum Snapshot {
 }
 
 struct State {
+    summary_deadline: Option<Instant>,
     timers: Vec<(String, f64)>,
     session: Session,
     trail_epoch: u64,
@@ -200,6 +201,7 @@ impl State {
 
 #[derive(Default)]
 struct Perf {
+    window: Option<summaries::Window>,
     screen: Option<String>,
 }
 
@@ -308,6 +310,7 @@ impl Client {
             auto: auto::properties(options.app_version.as_deref()),
             perf: Mutex::default(),
             state: Mutex::new(State {
+                summary_deadline: None,
                 timers: Vec::new(),
                 session: Session::new(now()),
                 trail_epoch: 0,
@@ -365,6 +368,91 @@ impl Client {
             PerformanceKind::Network => switches.network && shared.sampled,
         }
     }
+
+    #[doc(hidden)]
+    pub fn record_frame(&self, ms: f64) {
+        if self.measures(PerformanceKind::Frames) {
+            self.record(ms, |w, scene| w.frame(scene, ms));
+        }
+    }
+    #[doc(hidden)]
+    pub fn record_call(&self, endpoint: &str, method: &str, ms: f64, status: Option<u16>) {
+        if !self.measures(PerformanceKind::Network) {
+            return;
+        }
+        if endpoint.is_empty() || method.is_empty() || endpoint.len() > 8192 || method.len() > 8192
+        {
+            (self.shared().options.logger)("duckpanel: invalid endpoint or method; call dropped");
+            return;
+        }
+        let method = method.to_uppercase();
+        if [endpoint, &method]
+            .iter()
+            .any(|v| serde_json::to_vec(v).map_or(true, |b| b.len() > 8192))
+        {
+            (self.shared().options.logger)("duckpanel: endpoint or method too long; call dropped");
+            return;
+        }
+        self.record(ms, |w, _| w.call((endpoint.into(), method), ms, status));
+    }
+    fn record(&self, ms: f64, add: impl FnOnce(&mut summaries::Window, &str)) {
+        let shared = self.shared();
+        if !ms.is_finite() || ms.round() < 0. {
+            (shared.options.logger)("duckpanel: invalid duration; measurement dropped");
+            return;
+        }
+        loop {
+            let now = (shared.clock)();
+            let mut perf = shared.perf.lock().unwrap_or_else(|e| e.into_inner());
+            if shared.opted_out.load(Ordering::Relaxed) {
+                return;
+            }
+            let Perf { window, screen } = &mut *perf;
+            if window.as_ref().is_some_and(|w| w.remaining(now) <= 0.) {
+                drop(perf);
+                self.run_due();
+                continue;
+            }
+            let opening = window.is_none();
+            add(
+                window.get_or_insert_with(|| summaries::Window::new(now)),
+                screen.as_deref().unwrap_or("unknown"),
+            );
+            drop(perf);
+            if opening {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                if shared
+                    .perf
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .window
+                    .is_some()
+                {
+                    state.summary_deadline.get_or_insert(deadline);
+                    shared.changed.notify_all();
+                }
+            }
+            break;
+        }
+    }
+    #[cfg(test)]
+    fn summary_deadline(&self) -> Option<Instant> {
+        self.shared().state.lock().unwrap().summary_deadline
+    }
+    #[doc(hidden)]
+    pub fn run_due(&self) {
+        self.shared().run_due();
+    }
+    #[doc(hidden)]
+    pub fn background(&self) {
+        let shared = self.shared();
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let warnings = shared.end_window(&mut state, None).unwrap_or_default();
+        let warn = shared.start_flush(&mut state);
+        drop(state);
+        shared.report_summary(warnings, warn);
+    }
     pub fn has_opted_out(&self) -> bool {
         self.shared().state.lock().unwrap().opted_out
     }
@@ -405,6 +493,12 @@ impl Client {
                 s.trail_epoch = s.trail_epoch.wrapping_add(1);
                 if out {
                     s.timers.clear();
+                    self.shared()
+                        .perf
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .window = None;
+                    s.summary_deadline = None;
                     s.queue.clear_work();
                     s.deadline = None;
                 }
@@ -542,45 +636,9 @@ impl Client {
                 ("$name".into(), name.into()),
                 ("$duration_ms".into(), (duration as u64).into()),
             ]);
-            self.queue_performance(state, "$timing", fields, props, false)
+            self.shared()
+                .queue_performance(state, "$timing", fields, props, false)
         })
-    }
-
-    fn queue_performance(
-        &self,
-        state: &mut State,
-        event: &str,
-        fields: Properties,
-        caller: Properties,
-        summary: bool,
-    ) -> Result<(), &'static str> {
-        if state.opted_out {
-            return Ok(());
-        }
-        if caller.keys().any(|key| key.starts_with('$')) {
-            return Err("duckpanel: reserved property starting with $; performance event dropped");
-        }
-        let time = now();
-        let mut props = Properties::new();
-        for key in [
-            "$platform",
-            "$os",
-            "$os_version",
-            "$app_version",
-            "$device_model",
-        ] {
-            if let Some(value) = self.shared().auto.get(key) {
-                props.insert(key.into(), value.clone());
-            }
-        }
-        if !summary {
-            state.session.touch(time);
-            props.insert("$session_id".into(), state.session.id.clone().into());
-        }
-        props.extend(caller);
-        props.extend(fields);
-        crate::validation::validate_event(event, &props)?;
-        self.deliver_event(state, event, props, None, time)
     }
 
     pub fn track(&self, event: &str, props: Properties, ttl: Option<Value>) {
@@ -623,7 +681,66 @@ impl Client {
         crumb["data"] = Value::Object(caller);
         errors::fit_crumb(&mut crumb);
         state.push_crumb(crumb);
-        self.deliver_event(state, event, props, ttl, time)
+        self.shared().deliver_event(state, event, props, ttl, time)
+    }
+
+    #[doc(hidden)]
+    pub fn start_flush(&self) {
+        let shared = self.shared();
+        let mut state = shared.state.lock().unwrap();
+        let warn = shared.start_flush(&mut state);
+        drop(state);
+        if warn {
+            shared.warn_storage();
+        }
+    }
+
+    /// Wait up to five seconds for currently due attempts. Retries continue in the background.
+    pub fn flush(&self) -> bool {
+        self.shared().flush(false)
+    }
+}
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.0.flush(true);
+    }
+}
+impl Shared {
+    fn queue_performance(
+        &self,
+        state: &mut State,
+        event: &str,
+        fields: Properties,
+        caller: Properties,
+        summary: bool,
+    ) -> Result<(), &'static str> {
+        if state.opted_out {
+            return Ok(());
+        }
+        if caller.keys().any(|key| key.starts_with('$')) {
+            return Err("duckpanel: reserved property starting with $; performance event dropped");
+        }
+        let time = now();
+        let mut props = Properties::new();
+        for key in [
+            "$platform",
+            "$os",
+            "$os_version",
+            "$app_version",
+            "$device_model",
+        ] {
+            if let Some(value) = self.auto.get(key) {
+                props.insert(key.into(), value.clone());
+            }
+        }
+        if !summary {
+            state.session.touch(time);
+            props.insert("$session_id".into(), state.session.id.clone().into());
+        }
+        props.extend(caller);
+        props.extend(fields);
+        crate::validation::validate_event(event, &props)?;
+        self.deliver_event(state, event, props, None, time)
     }
 
     fn deliver_event(
@@ -634,7 +751,7 @@ impl Client {
         ttl: Option<Value>,
         time: i64,
     ) -> Result<(), &'static str> {
-        let shared = self.shared();
+        let shared = self;
         let opts = &shared.options;
         let per_call = ttl
             .filter(|_| !event.starts_with('$'))
@@ -677,28 +794,52 @@ impl Client {
         }
         per_call.map(|_| ())
     }
-    #[doc(hidden)]
-    pub fn start_flush(&self) {
-        let shared = self.shared();
-        let mut state = shared.state.lock().unwrap();
-        let warn = shared.start_flush(&mut state);
-        drop(state);
+
+    fn end_window(&self, state: &mut State, now: Option<f64>) -> Option<Vec<&'static str>> {
+        let mut perf = self.perf.lock().unwrap_or_else(|e| e.into_inner());
+        state.summary_deadline = None;
+        let window = perf.window.as_ref()?;
+        if let Some(now) = now {
+            let remaining = window.remaining(now);
+            if remaining > 0. {
+                state.summary_deadline =
+                    Some(Instant::now() + Duration::from_secs_f64(remaining.min(60000.) / 1000.));
+                return None;
+            }
+        }
+        let window = perf.window.take()?;
+        drop(perf);
+        Some(
+            window
+                .events()
+                .filter_map(|(event, fields)| {
+                    self.queue_performance(state, event, fields, Properties::new(), true)
+                        .err()
+                })
+                .collect(),
+        )
+    }
+    fn report_summary(&self, warnings: Vec<&'static str>, warn: bool) {
         if warn {
-            shared.warn_storage();
+            self.warn_storage();
+        }
+        for msg in warnings {
+            (self.options.logger)(msg);
         }
     }
+    fn run_due(&self) {
+        let now = (self.clock)();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(warnings) = self.end_window(&mut state, Some(now)) else {
+            self.changed.notify_all();
+            return;
+        };
+        let warn = state.snapshot_deadline.is_none() && self.save(&mut state);
+        drop(state);
+        self.changed.notify_all();
+        self.report_summary(warnings, warn);
+    }
 
-    /// Wait up to five seconds for currently due attempts. Retries continue in the background.
-    pub fn flush(&self) -> bool {
-        self.shared().flush(false)
-    }
-}
-impl Drop for Handle {
-    fn drop(&mut self) {
-        self.0.flush(true);
-    }
-}
-impl Shared {
     fn next_seq(&self) -> u64 {
         self.seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -744,6 +885,11 @@ impl Shared {
     fn flush(&self, closing: bool) -> bool {
         let start = Instant::now();
         let mut state = self.state.lock().unwrap();
+        let warnings = if closing {
+            self.end_window(&mut state, None).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let warn = self.start_flush(&mut state);
         let cutoff = Instant::now();
         let due = |s: &State| s.queue.outbox.iter().any(|b| b.due <= cutoff);
@@ -761,15 +907,19 @@ impl Shared {
             self.changed.notify_all();
         }
         drop(state);
-        if warn {
-            self.warn_storage()
-        }
+        self.report_summary(warnings, warn);
         done
     }
     fn run(&self, transport: Transport) {
         let mut state = self.state.lock().unwrap();
         while !state.stopped {
             let now = Instant::now();
+            if state.summary_deadline.is_some_and(|t| t <= now) {
+                drop(state);
+                self.run_due();
+                state = self.state.lock().unwrap();
+                continue;
+            }
             let flush_due = state.deadline.is_some_and(|t| t <= now);
             if flush_due || state.snapshot_deadline.is_some_and(|t| t <= now) {
                 if flush_due {
@@ -807,6 +957,7 @@ impl Shared {
                 .outbox
                 .iter()
                 .map(|b| b.due)
+                .chain(state.summary_deadline)
                 .chain(state.deadline)
                 .chain(state.snapshot_deadline)
                 .min();
@@ -853,3 +1004,6 @@ pub mod server;
 #[cfg(test)]
 #[path = "performance_tests.rs"]
 mod performance_tests;
+
+#[path = "summaries.rs"]
+mod summaries;
