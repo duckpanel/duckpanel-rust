@@ -194,11 +194,13 @@ fn corrupt_state_clamps_ttl_timer_and_close() {
         assert_eq!(logs.lock().unwrap().len(), 4)
     }
     let c = s.client();
+    c.hold_worker(true);
     logs.lock().unwrap().clear();
     for _ in 0..101 {
         c.track("test", Default::default(), None)
     }
     c.track("last", Default::default(), Some(json!(-1)));
+    c.hold_worker(false);
     let b = body(&s.answer(200));
     assert_eq!(b["sdk"]["dropped"], 2);
     assert_eq!(b["events"][99]["ttl_days"], 4);

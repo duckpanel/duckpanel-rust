@@ -287,7 +287,7 @@ pub fn init(key: &str, options: Options) -> Option<Client> {
 }
 impl Client {
     #[cfg(test)]
-    fn hold_worker(&self, on: bool) {
+    pub(crate) fn hold_worker(&self, on: bool) {
         let shared = self.shared();
         shared.state.lock().unwrap().worker_held = on;
         if !on {
