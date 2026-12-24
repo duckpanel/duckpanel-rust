@@ -13,7 +13,7 @@ run `cargo add duckpanel` and `cargo add tauri-plugin-duckpanel` in `src-tauri`.
 
 Set `DUCKPANEL_KEY` to your project key. With default options, the client
 uses `duckpanel::DEFAULT_ENDPOINT` (`https://ingest.duckpanel.io`) under
-contract 1.2. Keep the client alive for the application's lifetime.
+contract 1.3. Keep the client alive for the application's lifetime.
 
 ```rust
 fn main() -> Result<(), std::env::VarError> {
@@ -83,6 +83,35 @@ fn main() -> Result<(), std::env::VarError> {
 The shorter lifetime wins. Here the first event lasts seven days and the second inherits one calendar month. Use whole months, weeks or days totaling 1 to 3650 days.
 
 Delivery runs on a background thread. Calling `client.flush()` or dropping the last handle waits up to five seconds for delivery. Pending events are saved for restart.
+
+## Custom timings
+
+On a device, call `client.time("checkout")` before the work and
+`client.time_end("checkout", Default::default())` afterwards. Starting the
+same name again restarts the timer. The SDK sends a `$timing` event with
+the elapsed milliseconds and any properties passed at the end.
+
+On the server, `server.time(user_id, "checkout")` or
+`request.time("checkout")` returns an `Option<ServerTimer>`. If you get
+`Some(timer)`, call `timer.end(Default::default())` once. The timer keeps
+the user ID and excludes default and request properties.
+
+## Screens
+
+Call `client.screen("Checkout")` to add a breadcrumb and set the
+`$screen_name` on subsequent error reports. For paths, use
+`client.screen(&duckpanel::route_name("/orders/42?tab=details"))`.
+The helper removes queries and fragments and replaces ID-like segments
+with `*`, giving `/orders/*`.
+
+## Performance options
+
+The core measures nothing automatically. For integrations,
+`Options::performance` provides six switches, all enabled by default
+(`app_start`, `screen_load`, `web_vitals`, `hangs`, `frames` and `network`).
+`Options::performance_sample_rate` ranges from 0 to 1 and defaults to 1.
+Sampling applies per installation to screen loads, frames and network
+calls. Custom timings remain available at every rate.
 
 ## Offline storage
 
@@ -201,7 +230,7 @@ Focus loss starts a background save and flush. On quit, the plugin waits up to t
 
 ## Conformance
 
-Both clients meet Duckpanel contract 1.2.
+The Rust SDK meets Duckpanel contract 1.3.
 
-- [Device report](docs/conformance/contract-1.2.txt) — 51 PASS, 4 SKIP, 0 FAIL. The headless core lacks device metadata (C-PLAT-1) and access to the app version (C-PLAT-5). Shell callbacks need native tests (C-PLAT-8), and native apps have no page lifecycle (C-PLAT-9).
-- [Server report](docs/conformance/contract-1.2-server.txt) — 41 PASS, 1 SKIP, 0 FAIL. The suite automatically skips C-SRV-8 because Rust lacks `per_request`. The server adapter's hello declares `"capabilities":["server","context","instances","exceptions","await_flush","gzip"],"skips":{}`.
+- [Device report](docs/conformance/contract-1.3.txt) — 60 PASS, 17 SKIP, 0 FAIL. The headless core lacks device metadata (C-PLAT-1) and access to the app version (C-PLAT-5). Shell callbacks need native tests (C-PLAT-8), and native apps have no page lifecycle (C-PLAT-9). The core does not declare capabilities for native frames (C-NAT-4), app start (C-PERF-1), frames (C-PERF-3), network (C-PERF-4), hangs (C-HANG-1), exit reasons (C-HANG-2) or screenshots (C-ATT-1 through C-ATT-7).
+- [Server report](docs/conformance/contract-1.3-server.txt) — 46 PASS, 1 SKIP, 0 FAIL. The suite automatically skips C-SRV-8 because Rust lacks `per_request`. The server adapter's hello declares `"capabilities":["server","context","instances","exceptions","await_flush","gzip"],"skips":{}`.

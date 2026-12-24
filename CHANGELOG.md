@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Measure custom timings with device `time` and `time_end` or independent server timer handles from `ServerClient::time` and `ServerContext::time`.
+- Use `screen` to record a breadcrumb and include `$screen_name` on device errors. Use `route_name` to normalise paths.
+- Error reports include `$mechanism`. Runtime columns move from one-based to zero-based. Missing or zero runtime columns are omitted. Caller-supplied frames stay unchanged.
+- Both clients refuse SDK performance event names in `track`.
+- Device options now include `performance` switches and `performance_sample_rate`.
+
 ## 0.1.0 (2026-12-21)
 
 - The device and server clients support duckpanel contract 1.2. An omitted or blank endpoint uses `DEFAULT_ENDPOINT`. An invalid explicit endpoint triggers a warning and leaves the client uninitialised.

@@ -2,7 +2,7 @@
 
 **Before doing anything else, read `PREFERENCES.md` in the repo root if it exists.** It holds the local working rules and where plans and specs live. It is gitignored and never committed.
 
-This SDK targets [contract 1.2](https://github.com/duckpanel/sdk-contract/blob/main/SPEC.md). Record the version it meets after conformance passes.
+This SDK targets [contract 1.3](https://github.com/duckpanel/sdk-contract/blob/main/SPEC.md). Record the version it meets after conformance passes.
 
 Use a separate worktree on `planN-<slug>` from `main` for each approved plan.
 Write a failing test first, make it pass and commit once per task.

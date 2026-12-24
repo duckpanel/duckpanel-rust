@@ -37,8 +37,12 @@ PASS C-TTL-4
 PASS C-TTL-5
 PASS C-TTL-6
 PASS C-TTL-7
-PASS C-ERR-1
+PASS C-NAT-1
+PASS C-NAT-2
+PASS C-NAT-3
 PASS C-ERR-2
+SKIP C-NAT-4 missing capability native_frames
+PASS C-ERR-1
 PASS C-ERR-3
 PASS C-ERR-4
 PASS C-ERR-5
@@ -53,3 +57,21 @@ SKIP C-PLAT-9 Native apps have no page lifecycle.
 PASS C-PLAT-10
 PASS C-PLAT-13
 PASS C-PLAT-14
+PASS C-TIME-1
+PASS C-TIME-2
+PASS C-TIME-3
+SKIP C-PERF-1 missing capability app_start
+PASS C-PERF-2
+PASS C-PERF-5
+SKIP C-PERF-3 missing capability frames
+SKIP C-PERF-4 missing capability network
+PASS C-PERF-6
+SKIP C-HANG-1 missing capability hangs
+SKIP C-HANG-2 missing capability exit_reasons
+SKIP C-ATT-1 missing capability screenshot
+SKIP C-ATT-2 missing capability screenshot
+SKIP C-ATT-3 missing capability screenshot
+SKIP C-ATT-5 missing capability screenshot
+SKIP C-ATT-7 missing capability screenshot
+SKIP C-ATT-6 missing capability screenshot
+SKIP C-ATT-4 missing capability screenshot

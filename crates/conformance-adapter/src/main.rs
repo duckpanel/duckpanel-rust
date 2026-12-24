@@ -1,12 +1,23 @@
 use duckpanel::{Client, Options, Properties};
 use serde_json::{Value, json};
-use std::{env, io, sync::Arc, time::Duration};
+use std::{
+    env, io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+#[derive(Default)]
+struct Adapter {
+    client: Option<Client>,
+    last_init: Option<(String, Options)>,
+    clock: Arc<Mutex<f64>>,
+}
 
 fn main() -> io::Result<()> {
     let hello = json!({"hello": {
         "sdk": duckpanel::SDK_NAME,
         "version": duckpanel::SDK_VERSION,
-        "contract": "1.2",
+        "contract": "1.3",
         "capabilities": ["storage","sync_storage","instances","exceptions","await_flush","gzip","dev_environment"],
         "skips": {
             "C-PLAT-1": "The headless core has no device metadata provider.",
@@ -18,7 +29,7 @@ fn main() -> io::Result<()> {
         }
     }});
     println!("{hello}");
-    let mut handle = None;
+    let mut handle = Adapter::default();
     for line in io::stdin().lines() {
         let command: Value = match serde_json::from_str(&line?) {
             Ok(c) => c,
@@ -44,7 +55,7 @@ fn warning(line: &str) {
     println!("{}", json!({"warning":line}));
 }
 
-fn options(v: &Value) -> Result<Options, &'static str> {
+fn options(v: &Value, clock: Arc<Mutex<f64>>) -> Result<Options, &'static str> {
     let mut o = Options {
         endpoint: decode::<Option<String>>(&v["endpoint"])?.unwrap_or_default(),
         storage_directory: Some(
@@ -53,6 +64,7 @@ fn options(v: &Value) -> Result<Options, &'static str> {
                 .into(),
         ),
         logger: Arc::new(warning),
+        monotonic_clock: Some(Arc::new(move || *clock.lock().unwrap())),
         ttl: v.get("ttl").cloned(),
         environment: v["environment"].as_str().map(String::from),
         app_version: v["app_version"].as_str().map(String::from),
@@ -74,6 +86,22 @@ fn options(v: &Value) -> Result<Options, &'static str> {
     if let Some(b) = v.get("opt_out_by_default") {
         o.opt_out_by_default = decode(b)?;
     }
+    if let Some(rate) = v.get("performance_sample_rate") {
+        o.performance_sample_rate = rate.as_f64().unwrap_or(f64::NAN);
+    }
+    let perf = &mut o.performance;
+    for (key, field) in [
+        ("app_start", &mut perf.app_start),
+        ("screen_load", &mut perf.screen_load),
+        ("web_vitals", &mut perf.web_vitals),
+        ("hangs", &mut perf.hangs),
+        ("frames", &mut perf.frames),
+        ("network", &mut perf.network),
+    ] {
+        if let Some(value) = v["performance"].get(key) {
+            *field = decode(value)?;
+        }
+    }
     Ok(o)
 }
 
@@ -81,7 +109,7 @@ fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, &'static str> 
     serde_json::from_value(v.clone()).map_err(|_| "incorrect argument type")
 }
 
-fn execute(c: &Value, handle: &mut Option<Client>) -> Result<Value, &'static str> {
+fn execute(c: &Value, adapter: &mut Adapter) -> Result<Value, &'static str> {
     let string = |k: &str| c[k].as_str().ok_or("expected string");
     let props = |k: &str| -> Result<Properties, _> {
         c.get(k)
@@ -108,9 +136,13 @@ fn execute(c: &Value, handle: &mut Option<Client>) -> Result<Value, &'static str
             ));
         }
         "init" => {
-            *handle = duckpanel::init(string("key")?, options(opts)?);
+            let key = string("key")?;
+            let options = options(opts, adapter.clock.clone())?;
+            adapter.client = duckpanel::init(key, options.clone());
+            adapter.last_init = Some((key.to_owned(), options));
             return Ok(Value::Null);
         }
+        "route_name" => return Ok(json!(duckpanel::route_name(string("route")?))),
         "ttl_days" => {
             return Ok(json!(duckpanel::ttl_days(
                 &c["ttl"],
@@ -118,7 +150,7 @@ fn execute(c: &Value, handle: &mut Option<Client>) -> Result<Value, &'static str
             )));
         }
         "close" => {
-            drop(handle.take());
+            drop(adapter.client.take());
             return Ok(Value::Null);
         }
         "track" => client!().track(string("event")?, props("props")?, opts.get("ttl").cloned()),
@@ -135,8 +167,30 @@ fn execute(c: &Value, handle: &mut Option<Client>) -> Result<Value, &'static str
         "opt_out" => client!().opt_out(),
         "opt_in" => client!().opt_in(),
         "has_opted_out" => return Ok(json!(client!().has_opted_out())),
+        "clock" => {
+            *adapter.clock.lock().unwrap() += decode::<f64>(&c["advance_ms"])?;
+            client!().run_due();
+        }
+        "screen" => client!().screen(string("name")?),
+        "route" => client!().screen(&duckpanel::route_name(string("path")?)),
+        "time" => client!().time(string("name")?),
+        "time_end" => client!().time_end(string("name")?, props("props")?),
         "flush" | "background" => {
+            if cmd == "background" {
+                client!().background();
+            }
             client!().flush();
+        }
+        "capture_error" if c["unhandled"] == true => {
+            let message = string("message")?.to_owned();
+            let (key, mut options) = adapter.last_init.clone().ok_or("missing init")?;
+            options.capture_errors = true;
+            drop(adapter.client.take());
+            let client =
+                duckpanel::init(&key, options.clone()).ok_or("panic capture init failed")?;
+            let _ = std::thread::spawn(move || panic!("{message}")).join();
+            drop(client);
+            adapter.client = duckpanel::init(&key, options);
         }
         "capture_error" => client!().capture_error(
             &io::Error::other(string("message")?.to_owned()),

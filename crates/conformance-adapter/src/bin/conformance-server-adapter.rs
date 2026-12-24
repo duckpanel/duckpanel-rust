@@ -1,15 +1,24 @@
-use duckpanel::{Properties, ServerClient, ServerContext, ServerOptions, TrackOptions};
+use duckpanel::{
+    Properties, ServerClient, ServerContext, ServerOptions, ServerTimer, TrackOptions,
+};
 use serde_json::{Value, json};
-use std::{collections::HashMap, io, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 #[derive(Default)]
 struct Adapter {
+    clock: Arc<Mutex<f64>>,
+    timers: HashMap<String, ServerTimer>,
     client: Option<ServerClient>,
     contexts: HashMap<String, ServerContext>,
 }
 
 fn main() -> io::Result<()> {
-    let hello = json!({"hello":{"sdk":duckpanel::SDK_NAME,"version":duckpanel::SDK_VERSION,"contract":"1.2","capabilities":["server","context","instances","exceptions","await_flush","gzip"],"skips":{}}});
+    let hello = json!({"hello":{"sdk":duckpanel::SDK_NAME,"version":duckpanel::SDK_VERSION,"contract":"1.3","capabilities":["server","context","instances","exceptions","await_flush","gzip"],"skips":{}}});
     println!("{hello}");
     let mut handle = Adapter::default();
     for line in io::stdin().lines() {
@@ -37,10 +46,11 @@ fn warning(line: &str) {
     println!("{}", json!({"warning":line}));
 }
 
-fn options(v: &Value) -> Result<ServerOptions, &'static str> {
+fn options(v: &Value, clock: Arc<Mutex<f64>>) -> Result<ServerOptions, &'static str> {
     let mut o = ServerOptions {
         endpoint: decode::<Option<String>>(&v["endpoint"])?.unwrap_or_default(),
         logger: Arc::new(warning),
+        monotonic_clock: Some(Arc::new(move || *clock.lock().unwrap())),
         ttl: v.get("ttl").cloned(),
         environment: v["environment"].as_str().map(String::from),
         release: v["release"].as_str().map(String::from),
@@ -90,7 +100,8 @@ fn execute(c: &Value, adapter: &mut Adapter) -> Result<Value, &'static str> {
             ));
         }
         "init" => {
-            adapter.client = ServerClient::init(string("key")?, options(opts)?);
+            adapter.client =
+                ServerClient::init(string("key")?, options(opts, adapter.clock.clone())?);
             return Ok(Value::Null);
         }
         "ttl_days" => {
@@ -99,13 +110,18 @@ fn execute(c: &Value, adapter: &mut Adapter) -> Result<Value, &'static str> {
                 decode(&c["time_ms"])?
             )));
         }
+        "clock" => {
+            *adapter.clock.lock().unwrap() += decode::<f64>(&c["advance_ms"])?;
+            return Ok(Value::Null);
+        }
         "close" => {
+            adapter.timers.clear();
             adapter.contexts.clear();
             adapter.client.take();
             return Ok(Value::Null);
         }
-        "context" | "track" | "set" | "set_once" | "add" | "capture_error" | "flush"
-        | "shutdown" => {}
+        "time" | "time_end" | "context" | "track" | "set" | "set_once" | "add"
+        | "capture_error" | "flush" | "shutdown" => {}
         _ => return Err("unsupported command"),
     }
     let Some(client) = ServerClient::current(warning) else {
@@ -132,6 +148,19 @@ fn execute(c: &Value, adapter: &mut Adapter) -> Result<Value, &'static str> {
             );
             return Ok(Value::String(key));
         }
+        "time" => {
+            let Some(timer) = request().time(string("name")?) else {
+                return Ok(Value::Null);
+            };
+            let key = adapter.timers.len().to_string();
+            adapter.timers.insert(key.clone(), timer);
+            return Ok(Value::String(key));
+        }
+        "time_end" => adapter
+            .timers
+            .get(string("timer")?)
+            .ok_or("unknown timer")?
+            .end(props("props")?),
         "track" => request().track(
             string("event")?,
             props("props")?,
