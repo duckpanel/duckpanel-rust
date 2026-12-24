@@ -86,13 +86,14 @@ fn cycle(
             && let Some(sample) = sampler.take()
             && client.measures(PerformanceKind::Hangs)
             && client.hang_errors_on()
+            && let epoch = client.hang_epoch()
             && let Some(stack) = sample()
         {
             // The main thread may have resumed while we sampled it.
             match wait.try_recv() {
                 Ok(ms) => break ms,
                 Err(mpsc::TryRecvError::Disconnected) => return false,
-                Err(mpsc::TryRecvError::Empty) => client.hang_stack(stack),
+                Err(mpsc::TryRecvError::Empty) => client.hang_stack(stack, epoch),
             }
         }
     };

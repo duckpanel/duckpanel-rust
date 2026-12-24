@@ -216,15 +216,19 @@ impl Shared {
             && native::sampler_ready(|m| (o.logger)(m))
     }
     /// Holds the hang's report and saves it as the fatal report the next
-    /// launch sends if this run dies during the hang.
-    pub(in crate::client) fn hang_stack(&self, stack: NativeStack) {
+    /// launch sends if this run dies during the hang. A stack sampled at
+    /// `epoch` is dropped if a hang has ended since.
+    pub(in crate::client) fn hang_stack(&self, stack: NativeStack, epoch: u64) {
         if !self.hang_errors_on() {
             return;
         }
         native::start();
         let (frames, modules) = stack::build(stack.addresses());
         let mut s = self.state.lock().unwrap();
-        if s.opted_out {
+        // `record_hang` bumps the epoch before `take_hang` takes this lock,
+        // so a hang that ended before this point is seen here, and one that
+        // ends after it takes what is saved below.
+        if s.opted_out || self.hang_epoch.load(Ordering::SeqCst) != epoch {
             return;
         }
         let message = format!(
@@ -266,10 +270,13 @@ impl Shared {
     }
     /// Takes the held hang, if any, and deletes its saved file.
     pub(in crate::client) fn take_hang(&self) -> Option<(i64, Properties)> {
-        let held = self.state.lock().unwrap().hang.take();
+        let mut s = self.state.lock().unwrap();
+        let held = s.hang.take();
+        // Under the lock, so the next hang's file is never the one deleted.
         if let Some(store) = held.as_ref().and(self.store.as_ref()) {
             let _ = fs::remove_file(store.sidecar("hang"));
         }
+        drop(s);
         held
     }
 }

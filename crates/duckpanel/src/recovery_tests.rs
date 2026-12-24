@@ -242,11 +242,10 @@ fn saved_hang() -> (Server, PathBuf) {
     server.options.capture_errors = true;
     let client = server.client();
     client.screen("Play");
-    client.hang_stack(native::NativeStack::for_test(vec![
-        saved_hang as *const ()
-            as u64;
-        2
-    ]));
+    client.hang_stack(
+        native::NativeStack::for_test(vec![saved_hang as *const () as u64; 2]),
+        client.hang_epoch(),
+    );
     drop(client);
     let path = store_path(&server).with_extension("hang");
     assert!(path.exists());
@@ -347,9 +346,10 @@ fn hang_then_panic_child() {
         },
     )
     .unwrap();
-    client.hang_stack(native::NativeStack::for_test(vec![
-        hang_then_panic_child as *const () as u64,
-    ]));
+    client.hang_stack(
+        native::NativeStack::for_test(vec![hang_then_panic_child as *const () as u64]),
+        client.hang_epoch(),
+    );
     assert!(hang.exists());
     assert!(std::thread::spawn(|| panic!("failure")).join().is_err());
     std::process::exit(42);

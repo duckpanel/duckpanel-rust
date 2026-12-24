@@ -287,6 +287,8 @@ struct Shared {
     warned_review: AtomicBool,
     held: Mutex<std::collections::HashMap<String, attachments::Held>>,
     window_start: AtomicU64,
+    // Bumped by every `record_hang`; a stack sampled before then is stale.
+    hang_epoch: AtomicU64,
     frame_counts: [AtomicU32; 16],
     opted_out: AtomicBool,
     sampled: bool,
@@ -454,6 +456,7 @@ impl Client {
             }),
             auto: auto::properties(options.app_version.as_deref()),
             window_start: AtomicU64::new(NO_WINDOW),
+            hang_epoch: AtomicU64::new(0),
             frame_counts: Default::default(),
             perf: Mutex::default(),
             state: Mutex::new(State {
@@ -581,6 +584,9 @@ impl Client {
     }
     #[doc(hidden)]
     pub fn record_hang(&self, ms: f64) {
+        // Before any early return, so a stack sampled during this hang is
+        // never saved after it; `take_hang` below runs after the bump.
+        self.shared().hang_epoch.fetch_add(1, Ordering::SeqCst);
         if !self.measures(PerformanceKind::Hangs)
             || !self.shared().valid_duration(ms)
             || ms.round() / 1000. < self.shared().options.hang_threshold.as_secs_f64()
@@ -630,12 +636,19 @@ impl Client {
     }
     /// The main thread's stack, once per hang that passes `hang_error`; it is
     /// sent when the hang ends, or on the next launch if the app dies first.
+    /// `epoch` is `hang_epoch()` read before sampling: a stack sampled for a
+    /// hang that has since ended is dropped.
     #[doc(hidden)]
-    pub fn hang_stack(&self, stack: crate::NativeStack) {
+    pub fn hang_stack(&self, stack: crate::NativeStack, epoch: u64) {
         #[cfg(duckpanel_native)]
-        self.shared().hang_stack(stack);
+        self.shared().hang_stack(stack, epoch);
         #[cfg(not(duckpanel_native))]
-        let _ = stack;
+        let _ = (stack, epoch);
+    }
+    /// Read by a watchdog before it samples, then passed to `hang_stack`.
+    #[doc(hidden)]
+    pub fn hang_epoch(&self) -> u64 {
+        self.shared().hang_epoch.load(Ordering::SeqCst)
     }
     fn record_duration(&self, event: &str, ms: f64, extra: Option<(&str, String)>) {
         self.active(Snapshot::Coalesce, |state| {

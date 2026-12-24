@@ -910,7 +910,7 @@ mod hang_errors {
         let c = client(&p, |_| {});
         c.screen("Feed");
         assert!(c.hang_errors_on());
-        c.hang_stack(stack());
+        c.hang_stack(stack(), c.hang_epoch());
         let saved: Value = serde_json::from_slice(&std::fs::read(file(&c)).unwrap()).unwrap();
         assert_eq!(saved["v"], 1);
         use std::os::unix::fs::PermissionsExt;
@@ -943,12 +943,30 @@ mod hang_errors {
         assert_eq!(e["$modules"].as_array().unwrap().len(), 1);
         assert!(!e.contains_key("$attachments"));
         p.advance(10000.);
-        c.hang_stack(stack());
+        c.hang_stack(stack(), c.hang_epoch());
         c.record_hang(1999.);
         assert!(!file(&c).exists());
         assert_eq!(hangs(&c), 2);
         assert_eq!(self::errors(&c).len(), 1);
         p.warnings(0);
+    }
+
+    #[test]
+    fn a_stack_sampled_after_its_hang_ended_is_dropped() {
+        let p = Probe::default();
+        let c = client(&p, |_| {});
+        // The watchdog reads the epoch, then the hang ends before it saves the stack.
+        let epoch = c.hang_epoch();
+        c.record_hang(2500.);
+        c.hang_stack(stack(), epoch);
+        assert!(!file(&c).exists());
+        assert!(c.shared().state.lock().unwrap().hang.is_none());
+        p.advance(10000.);
+        c.record_hang(2500.);
+        assert_eq!(hangs(&c), 2);
+        assert!(errors(&c).is_empty());
+        c.hang_stack(stack(), c.hang_epoch());
+        assert!(file(&c).exists());
     }
 
     #[test]
@@ -961,7 +979,7 @@ mod hang_errors {
         ] {
             let c = client(&p, change);
             assert!(!c.hang_errors_on());
-            c.hang_stack(stack());
+            c.hang_stack(stack(), c.hang_epoch());
             assert!(!file(&c).exists());
             c.record_hang(2500.);
             assert!(errors(&c).is_empty());
@@ -972,7 +990,7 @@ mod hang_errors {
     fn debugger_stops_hang_errors() {
         let p = Probe::default();
         let c = client(&p, |_| {});
-        c.hang_stack(stack());
+        c.hang_stack(stack(), c.hang_epoch());
         assert!(file(&c).exists());
         native::test_switch(native::DEBUGGER, true);
         assert!(!c.hang_errors_on());
@@ -983,7 +1001,7 @@ mod hang_errors {
                 .iter()
                 .all(|e| e.event != "$hang" && e.event != "$error")
         );
-        c.hang_stack(stack());
+        c.hang_stack(stack(), c.hang_epoch());
         assert!(!file(&c).exists());
         native::test_switch(native::DEBUGGER, false);
         c.record_hang(2500.);
@@ -995,11 +1013,11 @@ mod hang_errors {
     fn opt_out_and_reset_delete_the_saved_hang() {
         let p = Probe::default();
         let c = client(&p, |_| {});
-        c.hang_stack(stack());
+        c.hang_stack(stack(), c.hang_epoch());
         c.opt_out();
         assert!(!file(&c).exists());
         c.opt_in();
-        c.hang_stack(stack());
+        c.hang_stack(stack(), c.hang_epoch());
         c.reset();
         assert!(!file(&c).exists());
         c.record_hang(2500.);

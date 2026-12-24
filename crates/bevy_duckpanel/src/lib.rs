@@ -244,10 +244,13 @@ fn watch_hangs(client: &Arc<Client>, start: Arc<AtomicU64>, threshold: std::time
                         >= threshold.as_secs_f64() * 1000.
                 {
                     sampled = bits;
+                    // Read before sampling: if the frame ends meanwhile, its
+                    // `record_hang` moves the epoch and the stack is dropped.
+                    let epoch = client.hang_epoch();
                     if let Some(stack) = duckpanel::sample(&handle)
                         && start.load(Relaxed) == bits
                     {
-                        client.hang_stack(stack);
+                        client.hang_stack(stack, epoch);
                     }
                 }
             }
