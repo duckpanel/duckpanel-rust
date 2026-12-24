@@ -68,10 +68,10 @@ SKIP C-PERF-4 missing capability network
 PASS C-PERF-6
 SKIP C-HANG-1 missing capability hangs
 SKIP C-HANG-2 missing capability exit_reasons
-SKIP C-ATT-1 missing capability screenshot
+PASS C-ATT-1
 SKIP C-ATT-2 missing capability screenshot
 SKIP C-ATT-3 missing capability screenshot
 SKIP C-ATT-5 missing capability screenshot
 SKIP C-ATT-7 missing capability screenshot
-SKIP C-ATT-6 missing capability screenshot
-SKIP C-ATT-4 missing capability screenshot
+PASS C-ATT-6
+PASS C-ATT-4

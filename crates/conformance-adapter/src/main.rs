@@ -9,8 +9,24 @@ use std::{
 #[derive(Default)]
 struct Adapter {
     client: Option<Client>,
+    lines: Vec<String>,
+    screen: Option<String>,
     last_init: Option<(String, Options)>,
     clock: Arc<Mutex<f64>>,
+}
+
+impl Adapter {
+    fn feed(&self, c: &Client) {
+        for line in &self.lines {
+            c.record_log(line);
+        }
+    }
+    fn start(&mut self, key: &str, options: Options) {
+        self.client = duckpanel::init(key, options);
+        if let Some(c) = &self.client {
+            self.feed(c);
+        }
+    }
 }
 
 fn main() -> io::Result<()> {
@@ -18,7 +34,7 @@ fn main() -> io::Result<()> {
         "sdk": duckpanel::SDK_NAME,
         "version": duckpanel::SDK_VERSION,
         "contract": "1.3",
-        "capabilities": ["storage","sync_storage","instances","exceptions","await_flush","gzip","dev_environment"],
+        "capabilities": ["storage","sync_storage","instances","exceptions","await_flush","gzip","dev_environment","logs"],
         "skips": {
             "C-PLAT-1": "The headless core has no device metadata provider.",
             "C-PLAT-5": "The library cannot read the caller's package version.",
@@ -89,6 +105,38 @@ fn options(v: &Value, clock: Arc<Mutex<f64>>) -> Result<Options, &'static str> {
     if let Some(rate) = v.get("performance_sample_rate") {
         o.performance_sample_rate = rate.as_f64().unwrap_or(f64::NAN);
     }
+    if v["attach_on"] == "all" {
+        o.attach_on = duckpanel::AttachOn::All;
+    }
+    if let Some(names) = v.get("no_screenshot_on") {
+        o.no_screenshot_on = decode(names)?;
+    }
+    for (name, field) in [
+        ("attach_logs", &mut o.attach_logs),
+        ("attach_screenshot", &mut o.attach_screenshot),
+        ("mask", &mut o.mask),
+    ] {
+        if let Some(value) = v.get(name) {
+            *field = decode(value)?;
+        }
+    }
+    if v["before_attachment"] == "test" {
+        o.before_attachment = Some(Arc::new(|info| {
+            if info.kind != duckpanel::AttachmentKind::Log {
+                return false;
+            }
+            let line = json!({
+                "kind":"log",
+                "screen_name":info.screen_name,
+                "error_type":info.error_type,
+                "handled":info.handled,
+                "fatal":info.fatal,
+                "count":info.lines.as_ref().map_or(0,Vec::len)
+            });
+            info.lines = Some(vec![line.to_string()]);
+            true
+        }));
+    }
     let perf = &mut o.performance;
     for (key, field) in [
         ("app_start", &mut perf.app_start),
@@ -138,7 +186,7 @@ fn execute(c: &Value, adapter: &mut Adapter) -> Result<Value, &'static str> {
         "init" => {
             let key = string("key")?;
             let options = options(opts, adapter.clock.clone())?;
-            adapter.client = duckpanel::init(key, options.clone());
+            adapter.start(key, options.clone());
             adapter.last_init = Some((key.to_owned(), options));
             return Ok(Value::Null);
         }
@@ -171,7 +219,18 @@ fn execute(c: &Value, adapter: &mut Adapter) -> Result<Value, &'static str> {
             *adapter.clock.lock().unwrap() += decode::<f64>(&c["advance_ms"])?;
             client!().run_due();
         }
-        "screen" => client!().screen(string("name")?),
+        "attachment_source" => {
+            adapter.lines = c.get("log").map(decode).transpose()?.unwrap_or_default();
+            if let Some(client) = &adapter.client {
+                adapter.feed(client);
+            }
+        }
+        "mark_no_capture" => {}
+        "screen" => {
+            let name = string("name")?;
+            client!().screen(name);
+            adapter.screen = Some(name.into());
+        }
         "route" => client!().screen(&duckpanel::route_name(string("path")?)),
         "time" => client!().time(string("name")?),
         "time_end" => client!().time_end(string("name")?, props("props")?),
@@ -188,9 +247,13 @@ fn execute(c: &Value, adapter: &mut Adapter) -> Result<Value, &'static str> {
             drop(adapter.client.take());
             let client =
                 duckpanel::init(&key, options.clone()).ok_or("panic capture init failed")?;
+            adapter.feed(&client);
+            if let Some(name) = &adapter.screen {
+                client.screen(name);
+            }
             let _ = std::thread::spawn(move || panic!("{message}")).join();
             drop(client);
-            adapter.client = duckpanel::init(&key, options);
+            adapter.start(&key, options);
         }
         "capture_error" => client!().capture_error(
             &io::Error::other(string("message")?.to_owned()),

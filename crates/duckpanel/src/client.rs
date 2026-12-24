@@ -238,6 +238,7 @@ struct Perf {
 }
 
 struct Journal {
+    log_ids: Vec<String>,
     fatal: std::collections::VecDeque<Event>,
     limiter: errors::Limiter,
     identity: Option<String>,
@@ -254,6 +255,7 @@ pub use attachments::{AttachOn, AttachmentInfo, AttachmentKind, BeforeAttachment
 
 struct Shared {
     logs: Mutex<std::collections::VecDeque<String>>,
+    log_epoch: AtomicU64,
     held: Mutex<std::collections::HashMap<String, attachments::Held>>,
     window_start: AtomicU64,
     frame_counts: [AtomicU32; 16],
@@ -378,6 +380,11 @@ impl Client {
             queue.clear_work();
         }
         queue.limit(options.max_queued_events);
+        let held = attachments::restore(
+            store.as_ref(),
+            &mut queue,
+            options.attach_logs && !opted_out,
+        );
         let deadline = (!queue.pending.is_empty()).then(Instant::now);
         let transport = Transport::new(&options.endpoint, key, options.request_timeout);
         let clock = options.monotonic_clock.take().unwrap_or_else(|| {
@@ -386,12 +393,21 @@ impl Client {
         });
         let shared = Arc::new(Shared {
             logs: Default::default(),
-            held: Default::default(),
+            log_epoch: AtomicU64::new(0),
+            held: Mutex::new(held),
             opted_out: AtomicBool::new(opted_out),
             sampled: queue.sample < options.performance_sample_rate,
             clock,
             seq: std::sync::atomic::AtomicU64::new(queue.journal_seq),
             journal: Mutex::new(Journal {
+                // Reserve randomness outside the panic hook.
+                log_ids: if options.attach_logs && options.capture_errors {
+                    (0..attachments::MAX_HELD)
+                        .map(|_| Uuid::new_v4().to_string())
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 fatal: Default::default(),
                 limiter: Default::default(),
                 identity: (!opted_out).then(|| queue.distinct_id.clone()),
@@ -980,6 +996,7 @@ impl Shared {
             .min();
         let distinct_id = state.queue.distinct_id.clone();
         let event = Event {
+            log_id: None,
             event: event.into(),
             time,
             props,

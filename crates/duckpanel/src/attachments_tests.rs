@@ -561,3 +561,147 @@ fn eviction_discards_log() {
         c.opt_out(); // Clear marker events before shutdown with the worker held.
     }
 }
+
+use std::{fs, process::Command};
+
+#[test]
+fn panic_log_restart() {
+    const CHILD: &str = "DUCKPANEL_LOG_CHILD";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let review = mode.clone();
+        let calls = AtomicU32::new(0);
+        let c = Client::new(
+            "a&b",
+            Options {
+                endpoint: "http://127.0.0.1:0".into(),
+                storage_directory: Some(std::env::var_os("LOG_DIR").unwrap().into()),
+                capture_errors: true,
+                attach_logs: mode != "off",
+                before_attachment: Some(Arc::new(move |_| match review.as_str() {
+                    "after_veto" => calls.fetch_add(1, Ordering::Relaxed) >= 10,
+                    "panic" => panic!("review"),
+                    "veto" => false,
+                    _ => true,
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        c.record_log("first\nsecond");
+        if mode == "after_veto" {
+            for i in 0..10 {
+                assert!(
+                    thread::spawn(move || panic!("rejected {i}"))
+                        .join()
+                        .is_err()
+                );
+            }
+        }
+        let _lock = (mode == "busy").then(|| c.shared().logs.lock().unwrap());
+        assert!(thread::spawn(|| panic!("failure")).join().is_err());
+        std::process::exit(42);
+    }
+    for mode in [
+        "after_veto",
+        "upload",
+        "off",
+        "busy",
+        "panic",
+        "veto",
+        "disabled",
+        "out",
+        "old",
+        "missing",
+        "reset",
+        "opt_out",
+        "orphan",
+        "legacy",
+    ] {
+        let mut server = Server::new();
+        server.listener.set_nonblocking(true).unwrap();
+        let dir = server.options.storage_directory.clone().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("panic_log_restart")
+            .env(CHILD, mode)
+            .env("LOG_DIR", &dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(42));
+        let journal = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().unwrap() == "journal")
+            .unwrap();
+        let journal_text = fs::read_to_string(&journal).unwrap();
+        let mut entry: Value = serde_json::from_str(journal_text.lines().last().unwrap()).unwrap();
+        if mode == "after_veto" {
+            assert!(entry["event"].get("log_id").is_some());
+            fs::write(&journal, format!("{entry}\n")).unwrap();
+        }
+        assert_eq!(entry["event"]["props"]["$fatal"], true);
+        let file = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().unwrap() == "gz");
+        assert_eq!(
+            file.is_some(),
+            !matches!(mode, "off" | "busy" | "panic" | "veto"),
+            "{mode}"
+        );
+        server.options.attach_logs = mode != "disabled";
+        server.options.opt_out_by_default = mode == "out";
+        match mode {
+            "missing" => fs::remove_file(file.as_ref().unwrap()).unwrap(),
+            "old" => {
+                entry["event"]["time"] = 1.into();
+                entry["event"]["props"]["$attachments"] = serde_json::json!([{}]);
+                fs::write(&journal, format!("{entry}\n")).unwrap()
+            }
+            "orphan" => fs::write(&journal, []).unwrap(),
+            "legacy" => {
+                fs::write(journal.with_extension("json"),r#"{"distinct_id":"id","pending":[{"event":"snapshot","time":1,"distinct_id":"id","props":{}}],"outbox":[],"dropped":0}"#).unwrap();
+                fs::write(&journal,concat!(r#"{"seq":1,"event":{"event":"journal","time":2,"distinct_id":"id","props":{}}}"#,"\n")).unwrap();
+            }
+            _ => {}
+        }
+        let c = server.client();
+        if !matches!(mode, "out" | "orphan") {
+            let (socket, bytes) = server.request();
+            let body: Value = serde_json::from_reader(GzDecoder::new(bytes.as_slice())).unwrap();
+            let event = &body["events"][0];
+            assert!(event.get("log_id").is_none());
+            if mode == "legacy" {
+                assert_eq!(event["event"], "snapshot");
+                assert_eq!(body["events"][1]["event"], "journal");
+            } else {
+                assert_eq!(event["props"]["$fatal"], true);
+            }
+            let p = event["props"].as_object().unwrap();
+            if matches!(mode, "upload" | "reset" | "opt_out" | "after_veto") {
+                assert_eq!(log(&c, p), "first\nsecond");
+                let id = p["$attachments"][0]["id"].as_str().unwrap();
+                if mode == "reset" {
+                    c.reset()
+                } else if mode == "opt_out" {
+                    c.opt_out()
+                }
+                let response = if mode == "after_veto" {
+                    "{}".to_owned()
+                } else {
+                    wanted(id)
+                };
+                answer(socket, 200, &response);
+                if mode == "upload" {
+                    answer(put(&server, &c, id), 200, "");
+                }
+            } else {
+                assert!(!p.contains_key("$attachments"));
+                answer(socket, 200, "{}");
+            }
+        }
+        finished(&server, &c);
+        assert!(!file.is_some_and(|p| p.exists()), "{mode}");
+    }
+}

@@ -96,6 +96,37 @@ impl Store {
         }
         Ok(q)
     }
+    pub fn log_path(&self, id: uuid::Uuid) -> PathBuf {
+        self.0.with_extension(format!("{id}.log.gz"))
+    }
+    pub fn prune_logs(&self, keep: impl Fn(&str) -> bool) {
+        let Some(dir) = self.0.parent() else { return };
+        let Some(stem) = self.0.file_stem().and_then(|s| s.to_str()) else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(rest) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix(stem))
+                .and_then(|n| n.strip_prefix('.'))
+            else {
+                continue;
+            };
+            let Some(id) = rest
+                .strip_suffix(".log.gz")
+                .or_else(|| rest.strip_suffix(".log.tmp"))
+            else {
+                continue;
+            };
+            if uuid::Uuid::parse_str(id).is_ok() && (rest.ends_with(".tmp") || !keep(id)) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
     pub fn journal_disabled(&self) -> bool {
         self.1.load(Ordering::Relaxed)
     }

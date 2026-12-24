@@ -101,6 +101,7 @@ fn track_limits() {
 #[test]
 fn nonfinite_values_on_wire() {
     let event = Event {
+        log_id: None,
         event: "open".into(),
         time: 0,
         distinct_id: "id".into(),

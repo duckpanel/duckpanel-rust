@@ -484,7 +484,10 @@ fn capture_panic(shared: &Shared, info: &std::panic::PanicHookInfo<'_>) -> Optio
     if registered.len() <= 255 && size(&registered) <= MAX {
         props = registered
     }
+    let epoch = shared.log_epoch.load(Ordering::Acquire);
+    let log_id = journal.log_ids.pop();
     let event = Event {
+        log_id: log_id.clone(),
         event: "$error".into(),
         time,
         distinct_id,
@@ -495,6 +498,11 @@ fn capture_panic(shared: &Shared, info: &std::panic::PanicHookInfo<'_>) -> Optio
     journal.fatal.push_back(event);
     if journal.fatal.len() > opts.max_queued_events {
         journal.fatal.pop_front();
+    }
+    let log_props = log_id.and_then(|id| Some((id, journal.fatal.back()?.props.clone())));
+    drop(journal);
+    if let Some((id, props)) = log_props {
+        shared.save_panic_log(store, &id, &props, epoch);
     }
     Some(())
 }

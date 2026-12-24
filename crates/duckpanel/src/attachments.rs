@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::{collections::HashMap, fs, io::Read};
 use std::{
     io::{self, Write},
     sync::OnceLock,
@@ -7,7 +8,8 @@ use std::{
 
 const MAX_LINES: usize = 500;
 const LINE_BYTES: usize = 2048;
-const MAX_HELD: usize = 10;
+pub(super) const MAX_HELD: usize = 10;
+const MAX_BYTES: usize = 5 * 1024 * 1024;
 
 /// Exception reports eligible for attachments.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -116,6 +118,7 @@ pub(super) struct Held {
     pub(super) bytes: Vec<u8>,
     pub(super) content_type: &'static str,
     pub(super) captured: SystemTime,
+    file: Option<PathBuf>,
     attempts: u32,
     wanted: Option<(String, Instant)>,
 }
@@ -141,6 +144,17 @@ fn cap(lines: &mut Vec<String>) {
 
 impl Shared {
     pub(super) fn clear_attachments(&self) {
+        self.log_epoch.fetch_add(1, Ordering::AcqRel);
+        if self.options.attach_logs && self.options.capture_errors {
+            self.journal
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .log_ids
+                .resize_with(MAX_HELD, || Uuid::new_v4().to_string());
+        }
+        if let Some(store) = &self.store {
+            store.prune_logs(|_| false);
+        }
         self.logs.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.held.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
@@ -155,23 +169,37 @@ impl Shared {
         {
             return None;
         }
-        let mut lines: Vec<_> = self.logs.lock().ok()?.iter().cloned().collect();
-        cap(&mut lines);
-        if lines.is_empty() {
-            return None;
-        }
-        Some(AttachmentInfo {
-            kind: AttachmentKind::Log,
+        log_info(
+            p,
             handled,
             fatal,
-            screen_name: p
-                .get("$screen_name")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            error_type: p.get("$error_type")?.as_str()?.into(),
-            lines: Some(lines),
-        })
+            self.logs.lock().ok()?.iter().cloned().collect(),
+        )
     }
+}
+fn log_info(
+    p: &Properties,
+    handled: bool,
+    fatal: bool,
+    mut lines: Vec<String>,
+) -> Option<AttachmentInfo> {
+    cap(&mut lines);
+    if lines.is_empty() {
+        return None;
+    }
+    Some(AttachmentInfo {
+        kind: AttachmentKind::Log,
+        handled,
+        fatal,
+        screen_name: p
+            .get("$screen_name")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        error_type: p.get("$error_type")?.as_str()?.into(),
+        lines: Some(lines),
+    })
+}
+impl Shared {
     pub(super) fn compress_log(&self, mut info: AttachmentInfo) -> Option<Vec<u8>> {
         if let Some(hook) = &self.options.before_attachment {
             match errors::guarded(|| hook(&mut info)) {
@@ -185,12 +213,150 @@ impl Shared {
                 }
             }
         }
-        let mut lines = info.lines?;
-        cap(&mut lines);
-        if lines.is_empty() {
-            return None;
+        encode(info)
+    }
+}
+fn encode(info: AttachmentInfo) -> Option<Vec<u8>> {
+    let mut lines = info.lines?;
+    cap(&mut lines);
+    if lines.is_empty() {
+        return None;
+    }
+    crate::queue::gzip(lines.join("\n").as_bytes()).ok()
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(path) = &self.file {
+            let _ = fs::remove_file(path);
         }
-        crate::queue::gzip(lines.join("\n").as_bytes()).ok()
+    }
+}
+
+pub(super) fn restore(
+    store: Option<&Store>,
+    queue: &mut Queue,
+    enabled: bool,
+) -> HashMap<String, Held> {
+    let mut held = HashMap::new();
+    let Some(store) = store else { return held };
+    let mut budget = MAX_BYTES;
+    for event in &mut queue.pending {
+        let Some(id) = event.log_id.as_ref() else {
+            continue;
+        };
+        event.props.remove("$attachments");
+        if !enabled || held.len() >= MAX_HELD || held.contains_key(id) {
+            continue;
+        }
+        let Ok(uuid) = Uuid::parse_str(id) else {
+            continue;
+        };
+        if uuid.to_string() != *id || uuid.get_version_num() != 4 {
+            continue;
+        }
+        let Some(captured) = u64::try_from(event.time)
+            .ok()
+            .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms)))
+        else {
+            continue;
+        };
+        if captured.elapsed().unwrap_or_default() >= LIFETIME {
+            continue;
+        }
+        let path = store.log_path(uuid);
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= budget as u64) {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if fs::File::open(&path)
+            .and_then(|f| f.take(budget as u64 + 1).read_to_end(&mut bytes))
+            .is_err()
+            || bytes.is_empty()
+            || bytes.len() > budget
+        {
+            continue;
+        }
+        event.props.insert(
+            "$attachments".into(),
+            json!([{"id":id,"kind":"log","bytes":bytes.len()}]),
+        );
+        if event.props.len() > 255 || errors::size(&event.props) > errors::MAX {
+            event.props.remove("$attachments");
+            continue;
+        }
+        budget -= bytes.len();
+        held.insert(
+            id.clone(),
+            Held {
+                bytes,
+                captured,
+                content_type: "text/plain",
+                file: Some(path),
+                attempts: 0,
+                wanted: None,
+            },
+        );
+    }
+    store.prune_logs(|id| held.contains_key(id));
+    held
+}
+
+impl Shared {
+    pub(super) fn save_panic_log(
+        &self,
+        store: &Store,
+        id: &str,
+        p: &Properties,
+        epoch: u64,
+    ) -> Option<()> {
+        let info = self
+            .logs
+            .try_lock()
+            .ok()
+            .and_then(|ring| log_info(p, false, true, ring.iter().cloned().collect()));
+        let hook = self.options.before_attachment.clone();
+        // Keep both application code and compression off the panicking thread.
+        let (bytes, replacement) = thread::Builder::new()
+            .spawn(move || {
+                let bytes = errors::guarded(|| {
+                    let mut info = info?;
+                    if hook.is_some_and(|review| !review(&mut info)) {
+                        return None;
+                    }
+                    encode(info)
+                })
+                .flatten();
+                // A skipped log must not consume a slot. Its old ID is already journalled.
+                let replacement = bytes
+                    .is_none()
+                    .then(|| errors::guarded(|| Uuid::new_v4().to_string()))
+                    .flatten();
+                (bytes, replacement)
+            })
+            .ok()?
+            .join()
+            .ok()?;
+        if let Some(next) = replacement {
+            let mut journal = self.journal.try_lock().ok()?;
+            if journal.log_ids.len() < MAX_HELD {
+                journal.log_ids.push(next);
+            }
+        }
+        let bytes = bytes?;
+        let path = store.log_path(Uuid::parse_str(id).ok()?);
+        let tmp = path.with_extension("tmp");
+        if fs::File::create_new(&tmp)
+            .and_then(|mut f| f.write_all(&bytes))
+            .and_then(|_| fs::rename(&tmp, &path))
+            .is_err()
+        {
+            let _ = fs::remove_file(tmp);
+        }
+        if self.log_epoch.load(Ordering::Acquire) != epoch || self.opted_out.load(Ordering::Acquire)
+        {
+            let _ = fs::remove_file(path);
+        }
+        Some(())
     }
     pub(super) fn queue_with_log(
         &self,
@@ -203,8 +369,7 @@ impl Shared {
         // attachment lock before journal I/O.
         let fits = self.held.lock().is_ok_and(|held| {
             held.len() < MAX_HELD
-                && held.values().map(|h| h.bytes.len()).sum::<usize>() + bytes.len()
-                    <= 5 * 1024 * 1024
+                && held.values().map(|h| h.bytes.len()).sum::<usize>() + bytes.len() <= MAX_BYTES
         });
         if !fits {
             return queue(p);
@@ -229,6 +394,7 @@ impl Shared {
                 bytes,
                 content_type: "text/plain",
                 captured,
+                file: None,
                 attempts: 0,
                 wanted: None,
             },

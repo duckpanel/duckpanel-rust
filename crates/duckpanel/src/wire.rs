@@ -3,6 +3,8 @@ use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Event {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_id: Option<String>,
     pub event: String,
     pub time: i64,
     pub distinct_id: String,
@@ -20,10 +22,20 @@ struct Sdk {
 }
 
 #[derive(Serialize)]
+struct WireEvent<'a> {
+    event: &'a str,
+    time: i64,
+    distinct_id: &'a str,
+    props: &'a Map<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl_days: Option<u32>,
+}
+
+#[derive(Serialize)]
 struct Batch<'a> {
     batch_id: &'a str,
     sdk: Sdk,
-    events: &'a [Event],
+    events: Vec<WireEvent<'a>>,
 }
 
 // The queue supplies its UUID and selected slice. Freeze these bytes for retries.
@@ -40,6 +52,15 @@ pub(crate) fn batch(
             version: crate::SDK_VERSION,
             dropped: (dropped > 0).then_some(dropped),
         },
-        events,
+        events: events
+            .iter()
+            .map(|e| WireEvent {
+                event: &e.event,
+                time: e.time,
+                distinct_id: &e.distinct_id,
+                props: &e.props,
+                ttl_days: e.ttl_days,
+            })
+            .collect(),
     })
 }

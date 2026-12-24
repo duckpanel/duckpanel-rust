@@ -116,6 +116,7 @@ impl ServerTimer {
         let time = now();
         s.enqueue(
             Event {
+                log_id: None,
                 event: "$timing".into(),
                 distinct_id: self.distinct_id.clone(),
                 time,
@@ -321,6 +322,7 @@ impl ServerContext {
             .min();
         s.enqueue(
             Event {
+                log_id: None,
                 event: event.into(),
                 distinct_id,
                 time,
@@ -400,6 +402,7 @@ impl ServerContext {
         let time = now();
         s.enqueue(
             Event {
+                log_id: None,
                 event: "$error".into(),
                 distinct_id,
                 time,
