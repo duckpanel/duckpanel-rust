@@ -6,8 +6,9 @@ pub fn start<R: Runtime>(
     app: &AppHandle<R>,
     client: &Client,
     threshold: Duration,
+    hangs: bool,
 ) -> Option<thread::JoinHandle<()>> {
-    if !client.measures(PerformanceKind::Hangs) {
+    if !hangs {
         return None;
     }
     // Match the minimum applied by Client::new.
@@ -124,7 +125,28 @@ mod tests {
             },
             ..Default::default()
         };
+        let hangs = options.performance.hangs;
         let client = duckpanel::Client::new("test", options).unwrap();
-        assert!(start(app.handle(), &client, Duration::from_millis(500)).is_none());
+        assert!(start(app.handle(), &client, Duration::from_millis(500), hangs).is_none());
+    }
+
+    #[test]
+    fn opted_out_launch_starts_watchdog_for_later_opt_in() {
+        let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+        let storage = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let options = duckpanel::Options {
+            endpoint: "http://127.0.0.1:0".into(),
+            storage_directory: Some(storage.path().into()),
+            opt_out_by_default: true,
+            performance: duckpanel::PerformanceOptions {
+                hangs: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let hangs = options.performance.hangs;
+        let client = duckpanel::Client::new("test", options).unwrap();
+        assert!(client.has_opted_out());
+        assert!(start(app.handle(), &client, Duration::from_millis(500), hangs).is_some());
     }
 }

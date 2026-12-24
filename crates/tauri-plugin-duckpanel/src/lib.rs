@@ -44,9 +44,10 @@ pub fn init<R: Runtime>(key: &str, mut options: duckpanel::Options) -> TauriPlug
                 .get_or_insert_with(|| app.package_info().version.to_string());
             options.sdk_name = Some("tauri");
             let threshold = options.hang_threshold;
+            let hangs = options.performance.hangs;
             if let Some(client) = duckpanel::Client::new(&key, options) {
                 app.manage(commands::Painted::default());
-                watchdog::start(app, &client, threshold);
+                watchdog::start(app, &client, threshold, hangs);
                 app.manage(client);
             }
             Ok(())
@@ -102,6 +103,10 @@ mod tests {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let options = duckpanel::Options {
             storage_directory: Some(dir.path().into()),
+            performance: duckpanel::PerformanceOptions {
+                hangs: false,
+                ..Default::default()
+            },
             endpoint: format!("http://{}/", server.server_addr()),
             ..Default::default()
         };
