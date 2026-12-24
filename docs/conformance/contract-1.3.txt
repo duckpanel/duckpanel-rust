@@ -41,7 +41,7 @@ PASS C-NAT-1
 PASS C-NAT-2
 PASS C-NAT-3
 PASS C-ERR-2
-SKIP C-NAT-4 missing capability native_frames
+PASS C-NAT-4
 PASS C-ERR-1
 PASS C-ERR-3
 PASS C-ERR-4

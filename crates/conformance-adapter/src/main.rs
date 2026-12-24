@@ -1,7 +1,8 @@
 use duckpanel::{Client, Options, Properties};
 use serde_json::{Value, json};
 use std::{
-    env, io,
+    env,
+    io::{self, Write},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -34,7 +35,7 @@ fn main() -> io::Result<()> {
         "sdk": duckpanel::SDK_NAME,
         "version": duckpanel::SDK_VERSION,
         "contract": "1.3",
-        "capabilities": ["storage","sync_storage","instances","exceptions","await_flush","gzip","dev_environment","logs"],
+        "capabilities": ["storage","sync_storage","instances","exceptions","await_flush","gzip","dev_environment","logs","native_frames"],
         "skips": {
             "C-PLAT-1": "The headless core has no device metadata provider.",
             "C-PLAT-5": "The library cannot read the caller's package version.",
@@ -60,6 +61,10 @@ fn main() -> io::Result<()> {
             Err(error) => json!({"id":id,"ok":false,"error":error}),
         };
         println!("{response}");
+        if command["cmd"] == "crash" {
+            io::stdout().flush()?;
+            duckpanel::trigger_crash();
+        }
         if command["cmd"] == "close" {
             break;
         }
@@ -73,6 +78,7 @@ fn warning(line: &str) {
 
 fn options(v: &Value, clock: Arc<Mutex<f64>>) -> Result<Options, &'static str> {
     let mut o = Options {
+        native_crashes: Some(true),
         endpoint: decode::<Option<String>>(&v["endpoint"])?.unwrap_or_default(),
         storage_directory: Some(
             env::var_os("DUCKPANEL_CONFORMANCE_STATE_DIR")
@@ -197,6 +203,7 @@ fn execute(c: &Value, adapter: &mut Adapter) -> Result<Value, &'static str> {
                 decode(&c["time_ms"])?
             )));
         }
+        "crash" => {}
         "close" => {
             drop(adapter.client.take());
             return Ok(Value::Null);
