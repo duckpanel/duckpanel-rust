@@ -160,6 +160,121 @@ Capture is best effort. The hook skips the report if the journal lock is busy.
 If the client state lock is busy, the report may lack the event trail and
 automatic properties.
 
+## Native crashes
+
+`Options::native_crashes` is an `Option<bool>`. It defaults to `None`.
+The core installs a signal handler only for `Some(true)`. Bevy and Tauri
+use `Some(true)` when you leave it at `None` and enable `capture_errors`.
+Set `Some(false)` to opt out. `ServerClient` never installs a signal handler.
+
+The panic hook and signal handler both affect the whole process. The first
+client to enable native capture installs the handler. It catches SIGSEGV,
+SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP and SIGSYS. It writes a record to
+a file opened in advance, then calls the previous handler so other tools
+and system crash reports still work. If the file can't be opened, the SDK
+logs one warning and skips installation. Another library can replace the
+handler later.
+
+The handler is installed even under a debugger. The debugger gets the
+signal first, so a crash usually stops there and goes unreported.
+
+On the next launch, the SDK sends an `$error` with `$mechanism: "signal"`,
+`$handled: false` and `$fatal: true`. Each frame has an address and, when
+known, a module. `$modules` lists file names, base addresses, debug IDs
+and architectures. The report also carries the screen, the session and
+the newest breadcrumbs (up to about 12 KiB).
+
+The panic hook still reports panics. With `panic = "unwind"`, the SDK
+treats SIGABRT on the same thread within one second of the last panic as
+part of that panic. With `panic = "abort"`, the same rule has no time limit.
+A segfault after a caught panic still gets its own report.
+
+### Platforms and limits
+
+- Tested on macOS arm64 and x86_64 and Linux aarch64. Linux x86_64 is untested.
+- Stack overflow capture relies on Rust's alternate signal stack on the main
+  thread and threads started with `std::thread`. It doesn't cover foreign
+  threads. macOS reports `Stack overflow`. Linux reports `SIGSEGV` with
+  the message `Invalid memory access`.
+- Linux refreshes the module list once a second. A library loaded just
+  before the crash may be missing. On Linux x86_64, build with
+  `RUSTFLAGS="-C force-frame-pointers=yes"` for full stacks. The walk can
+  stop early in code built without frame pointers.
+- Windows and other targets don't support native crash capture or hang
+  errors yet. With `native_crashes: Some(true)`, including the plugin
+  default with `capture_errors` on, each client logs
+  `duckpanel: native crash capture is not available on this platform`
+  once at startup and installs no native crash handler.
+- The Rust SDK can't report out-of-memory exits on any platform, including macOS.
+
+## Hang errors
+
+The core has no main loop. Bevy watches frames and Tauri watches main-thread
+pings. Set `Options::hang_error` to a `Duration` (default 2 s).
+`Duration::ZERO` turns off hang errors. If a nonzero value is below
+`hang_threshold`, the SDK raises it to that threshold and logs a warning.
+
+The watchdog takes no stack sample until a frame or ping passes
+`hang_error`. It then samples once, briefly suspending the thread on
+macOS or signalling it on Linux. If the thread resumes between checks
+(100 ms apart), you may get only the usual `$hang` measurement.
+
+When the hang ends, the SDK reports a `Hang` error with `$mechanism: "hang"`
+and `$fatal: false` alongside `$hang`. If the app dies during the hang,
+the next launch reports the saved hang with `$fatal: true`. A native crash
+takes precedence over a saved hang.
+
+Set `performance.hangs` to `false` to disable both reports.
+`capture_errors: false` disables the error alone. On supported targets,
+the SDK skips both sampling and `$hang` under a debugger. It sends no hang
+error and deletes any saved hang found at startup without sending it.
+
+## Error privacy and storage
+
+Native frames and modules use file names only. Rust panic locations include
+the paths written into the build on the developer's machine, sent as they are.
+The error's message is sent as it is. To remove anything private from it, edit `$error_message` in `before_send`.
+The callback also runs for native reports on the next launch.
+Native crashes and hang errors have no screenshot or log attached.
+
+The SDK keeps crash and hang records in its storage directory. It removes
+them on opt-out, on reset and after processing them. It discards unreadable
+records and unknown file format versions. A partial crash record can still
+supply the first frame.
+
+## Readable native crashes
+
+Keep debug info in your release build. In the workspace `Cargo.toml`, use
+
+```toml
+[profile.release]
+debug = "line-tables-only"
+```
+
+`debug = true` also works. You can ship a stripped binary
+(`strip = "symbols"`) if you keep the matching debug files for upload.
+
+- On macOS, the default `split-debuginfo = "packed"` creates
+  `target/release/<bin>.dSYM`. Its UUID matches the binary's.
+- On Linux, keep the unstripped binary or run
+  `objcopy --only-keep-debug <bin> <bin>.debug` before stripping.
+  Pass `-C link-arg=-Wl,--build-id` to rustc to get a GNU build ID.
+  Without one the module has no debug ID. Duckpanel can group its frames
+  but can't turn their addresses into function names and source lines.
+
+Cargo has no after-build step. Run this command after `cargo build --release`
+with the debug files in the upload directory.
+
+```sh
+npx duckpanel symbols upload target/release [--url U] [--wait [--timeout S]]
+```
+
+Set `DUCKPANEL_UPLOAD_TOKEN` in the environment. Never commit it.
+Without a token the command prints one line and exits with status 0.
+
+Duckpanel has no symbols for system libraries. Those frames show the
+function name if the device supplied one, or the module and address.
+
 ## Error attachments
 
 Device attachments are off by default. In `Options`, enable `attach_logs`,
@@ -232,7 +347,7 @@ Properties merge in order, with later values winning — `default_props`, automa
 
 Only `capture_error` allows an omitted ID. An explicit valid `distinct_id` on the call takes precedence over the request handle's ID. If the call omits the ID, `capture_error` uses the handle's ID. With neither an ID nor a handle, it uses the fixed literal `$server`. Automatic panic reports also use `$server`. The SDK never generates or stores this ID as identity. An explicitly empty or non-string ID (including `null`) triggers a warning and drops the report even with a valid request handle. The environment defaults to `production`.
 
-Manual capture always works. Automatic capture is off by default because panic hooks affect the whole process. Set `capture_errors: true` to opt in and keep the first enabled client alive. The hook chains the previous hook and preserves normal crash behaviour.
+Manual capture always works. Automatic capture is off by default because the panic hook affects the whole process. The device signal handler is also process-wide. Server clients never install it. Set `capture_errors: true` to opt in and keep the first enabled client alive. The hook chains the previous hook and preserves normal crash behaviour.
 
 ### Delivery and shutdown
 
@@ -271,7 +386,7 @@ When a window loses focus or Bevy sends `AppLifecycle::WillSuspend` or `Suspende
 
 ## Tauri
 
-The [Tauri plugin and JavaScript guide](crates/tauri-plugin-duckpanel/README.md) covers registration, permissions and webview calls. All webviews share one Rust client per app, with `sdk.name` set to `tauri`. Call `captureErrors()` in each webview for uncaught errors and unhandled rejections. Enable `capture_errors` for Rust panics.
+The [Tauri plugin and JavaScript guide](crates/tauri-plugin-duckpanel/README.md) covers registration, permissions and webview calls. All webviews share one Rust client per app, with `sdk.name` set to `tauri`. Call `captureErrors()` in each webview for uncaught errors and unhandled rejections. Enable `capture_errors` for Rust panics and, by default, native crashes.
 
 Focus loss starts a background save and flush. On quit, the plugin waits up to three seconds for delivery. Persisted events carry over to the next launch.
 

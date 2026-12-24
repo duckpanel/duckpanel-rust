@@ -113,7 +113,15 @@ A watchdog thread waits 100 ms between pings to the Rust main thread.
 It records `$hang` when the delay before a ping runs reaches
 `options.hang_threshold` (default 500 ms, minimum 250 ms). To filter out
 system sleep, it discards a cycle if its own wait overruns by at least
-half the threshold. Hang reports do not yet include a stack trace.
+half the threshold.
+
+Set `options.hang_error` to a `Duration` (default 2 s). The watchdog takes
+one sample of the Rust main thread's stack when a ping waits past that delay. A recovered hang sends a non-fatal
+`Hang` error alongside `$hang`. If the app dies during the hang, the next
+launch reports the saved hang as fatal. `Duration::ZERO` or disabling
+`capture_errors` turns off the error. Disabling `performance.hangs` also
+turns off the measurement. On [supported targets](../../README.md#platforms-and-limits),
+a debugger suppresses both and any saved hang is discarded at startup.
 
 Call `tauri_plugin_duckpanel::request(&app, method, url)` before sending
 an HTTP request from Rust. It returns `None` before setup. If it returns
@@ -145,6 +153,40 @@ launch. See [panic capture limitations](../../README.md#panic-capture).
 Since 0.1.0, reports forwarded by `captureErrors()` have changed to
 `$handled: false` for uncaught errors and unhandled rejections.
 Manual `captureError()` calls still set `$handled: true`.
+
+### Native crashes
+
+This covers the Rust side only. The web SDK still reports webview errors.
+
+With `capture_errors` on, the plugin changes `native_crashes: None` to
+`Some(true)`. Explicit values win. `Some(false)` turns capture off.
+`Some(true)` enables it even with `capture_errors` off.
+
+The Rust panic hook and signal handler affect the whole process. The SDK
+reports native crashes on the next launch. A debugger gets the signal first
+and usually stops the crash before the handler runs. Native crashes and
+hang errors have no screenshot or log attached.
+
+See [platforms and limits](../../README.md#platforms-and-limits).
+On unsupported targets, including Windows, enabling native capture logs
+`duckpanel: native crash capture is not available on this platform`
+once per client at startup and installs no native crash handler.
+
+### Readable native crashes
+
+Set `debug = "line-tables-only"` under `[profile.release]`. Keep the macOS
+dSYM or the unstripped Linux binary with its GNU build ID. Set
+`DUCKPANEL_UPLOAD_TOKEN` in the environment. Never commit it.
+After `cargo build --release`, run `npx duckpanel symbols upload target/release`.
+See [Readable native crashes](../../README.md#readable-native-crashes).
+
+In `tauri.conf.json`, you can run the upload before bundling.
+
+```json
+"build": { "beforeBundleCommand": "npx duckpanel symbols upload target/release" }
+```
+
+Keep using the web SDK's upload for webview source maps.
 
 ### Device logs
 

@@ -55,6 +55,30 @@ handler. Bevy's default handler panics and the panic hook reports it, with
 logs if enabled. If your handler swallows the error, you get no report.
 The wrapper ignores `Info` and lower severities.
 
+### Native crashes
+
+With `capture_errors` on, the plugin changes `native_crashes: None` to
+`Some(true)`. Explicit values win. `Some(false)` turns capture off.
+`Some(true)` enables it even with `capture_errors` off.
+
+The Rust panic hook and signal handler affect the whole process. The SDK
+reports native crashes on the next launch. A debugger gets the signal first
+and usually stops the crash before the handler runs. Native crashes and
+hang errors have no screenshot or log attached.
+
+See [platforms and limits](../../README.md#platforms-and-limits).
+On unsupported targets, including Windows, enabling native capture logs
+`duckpanel: native crash capture is not available on this platform`
+once per client at startup and installs no native crash handler.
+
+### Readable native crashes
+
+Set `debug = "line-tables-only"` under `[profile.release]`. Keep the macOS
+dSYM or the unstripped Linux binary with its GNU build ID. Set
+`DUCKPANEL_UPLOAD_TOKEN` in the environment. Never commit it.
+After `cargo build --release`, run `npx duckpanel symbols upload target/release`.
+See [Readable native crashes](../../README.md#readable-native-crashes).
+
 ## Screenshots
 
 Set `attach_screenshot: true`. The plugin has no renderer dependency and takes
@@ -132,10 +156,23 @@ next start. Panic reports never include screenshots.
   In reactive or low-power modes these intervals include idle waits.
   Set `options.performance.frames = false` in those modes.
 - `$hang` measures one update's own work from `First` to `Last`. Idle time
-  between updates is excluded. A debugger pause during an update counts.
+  between updates is excluded.
   Set `options.hang_threshold` to a `Duration` (default 500 ms, minimum 250 ms).
   Updates that reach the threshold can send one hang per 10 seconds.
-  The plugin does not yet send hang errors with a stack trace.
+
+The plugin runs `duckpanel-hang-watchdog` only when hang errors are on.
+It stops when the client is dropped.
+The watchdog samples the thread that added the plugin, normally the main thread that calls `app.update()`.
+If you build the app on one thread and run it on another, hang errors sample
+the wrong thread. Frame tracking still allocates nothing.
+
+Set `options.hang_error` to a `Duration` (default 2 s). The watchdog takes
+one stack sample when a frame runs past that delay. A recovered hang sends a non-fatal
+`Hang` error alongside `$hang`. If the app dies during the hang, the next
+launch reports the saved hang as fatal. `Duration::ZERO` or disabling
+`capture_errors` turns off the error. Disabling `performance.hangs` also
+turns off the measurement. On [supported targets](../../README.md#platforms-and-limits),
+a debugger suppresses both and any saved hang is discarded at startup.
 
 Frame and hang measurements skip the first update, unfocused or suspended
 periods, and the first update after focus returns or the app resumes.

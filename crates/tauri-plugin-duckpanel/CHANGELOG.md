@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Added `Options::native_crashes` for native crash reports on the next launch. With `capture_errors` on, `None` becomes `Some(true)`. Explicit values are preserved.
+- Added `Options::hang_error` (default 2 s, zero disables it). The plugin reports long hangs with a stack, non-fatal on recovery or fatal on the next launch if the app dies.
+- On supported macOS and Linux targets, debugger breaks no longer count as hangs. The SDK skips hang measurements and errors under a debugger.
+- Adding these fields breaks `Options` literals that list every field. Add both fields or use `..Default::default()`.
+
 - Attach device logs from your Rust logger, including panic logs saved for the next launch.
 - Changed `captureErrors()` from `$handled: true` in 0.1.0 to `$handled: false` for uncaught webview errors and unhandled rejections. Manual `captureError()` stays handled.
 - Measure cold start and Rust main-thread hangs. Time Rust HTTP calls with `request`.
