@@ -35,6 +35,9 @@ pub struct Batch {
     pub attempts: u32,
     #[serde(skip, default = "Instant::now")]
     pub due: Instant,
+    // Only file-backed logs can be recovered with a frozen retry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panic_logs: Vec<(String, i64)>,
     #[serde(skip)]
     pub attachment_ids: Vec<String>,
 }
@@ -174,6 +177,15 @@ impl Queue {
                     json: Default::default(),
                 }
                 .into(),
+                panic_logs: events[..count]
+                    .iter()
+                    .filter_map(|event| {
+                        let id = event.log_id.as_ref()?;
+                        attachment_ids(event)
+                            .any(|listed| listed == *id)
+                            .then(|| (id.clone(), event.time))
+                    })
+                    .collect(),
                 attachment_ids: events[..count].iter().flat_map(attachment_ids).collect(),
                 count,
                 attempts: 0,

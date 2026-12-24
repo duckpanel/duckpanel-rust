@@ -563,10 +563,10 @@ fn eviction_discards_log() {
 }
 
 use std::{fs, process::Command};
+const CHILD: &str = "DUCKPANEL_LOG_CHILD";
 
 #[test]
-fn panic_log_restart() {
-    const CHILD: &str = "DUCKPANEL_LOG_CHILD";
+fn panic_log_child() {
     if let Ok(mode) = std::env::var(CHILD) {
         let review = mode.clone();
         let calls = AtomicU32::new(0);
@@ -601,107 +601,350 @@ fn panic_log_restart() {
         assert!(thread::spawn(|| panic!("failure")).join().is_err());
         std::process::exit(42);
     }
-    for mode in [
-        "after_veto",
-        "upload",
-        "off",
-        "busy",
-        "panic",
-        "veto",
-        "disabled",
-        "out",
-        "old",
-        "missing",
-        "reset",
-        "opt_out",
-        "orphan",
-        "legacy",
-    ] {
-        let mut server = Server::new();
-        server.listener.set_nonblocking(true).unwrap();
-        let dir = server.options.storage_directory.clone().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .arg("panic_log_restart")
-            .env(CHILD, mode)
-            .env("LOG_DIR", &dir)
-            .status()
-            .unwrap();
-        assert_eq!(status.code(), Some(42));
-        let journal = fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| p.extension().unwrap() == "journal")
-            .unwrap();
-        let journal_text = fs::read_to_string(&journal).unwrap();
-        let mut entry: Value = serde_json::from_str(journal_text.lines().last().unwrap()).unwrap();
-        if mode == "after_veto" {
-            assert!(entry["event"].get("log_id").is_some());
-            fs::write(&journal, format!("{entry}\n")).unwrap();
-        }
-        assert_eq!(entry["event"]["props"]["$fatal"], true);
-        let file = fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| p.extension().unwrap() == "gz");
-        assert_eq!(
-            file.is_some(),
-            !matches!(mode, "off" | "busy" | "panic" | "veto"),
-            "{mode}"
-        );
-        server.options.attach_logs = mode != "disabled";
-        server.options.opt_out_by_default = mode == "out";
-        match mode {
-            "missing" => fs::remove_file(file.as_ref().unwrap()).unwrap(),
-            "old" => {
-                entry["event"]["time"] = 1.into();
-                entry["event"]["props"]["$attachments"] = serde_json::json!([{}]);
-                fs::write(&journal, format!("{entry}\n")).unwrap()
-            }
-            "orphan" => fs::write(&journal, []).unwrap(),
-            "legacy" => {
-                fs::write(journal.with_extension("json"),r#"{"distinct_id":"id","pending":[{"event":"snapshot","time":1,"distinct_id":"id","props":{}}],"outbox":[],"dropped":0}"#).unwrap();
-                fs::write(&journal,concat!(r#"{"seq":1,"event":{"event":"journal","time":2,"distinct_id":"id","props":{}}}"#,"\n")).unwrap();
-            }
-            _ => {}
-        }
-        let c = server.client();
-        if !matches!(mode, "out" | "orphan") {
-            let (socket, bytes) = server.request();
-            let body: Value = serde_json::from_reader(GzDecoder::new(bytes.as_slice())).unwrap();
-            let event = &body["events"][0];
-            assert!(event.get("log_id").is_none());
-            if mode == "legacy" {
-                assert_eq!(event["event"], "snapshot");
-                assert_eq!(body["events"][1]["event"], "journal");
-            } else {
-                assert_eq!(event["props"]["$fatal"], true);
-            }
-            let p = event["props"].as_object().unwrap();
-            if matches!(mode, "upload" | "reset" | "opt_out" | "after_veto") {
-                assert_eq!(log(&c, p), "first\nsecond");
-                let id = p["$attachments"][0]["id"].as_str().unwrap();
-                if mode == "reset" {
-                    c.reset()
-                } else if mode == "opt_out" {
-                    c.opt_out()
-                }
-                let response = if mode == "after_veto" {
-                    "{}".to_owned()
-                } else {
-                    wanted(id)
-                };
-                answer(socket, 200, &response);
-                if mode == "upload" {
-                    answer(put(&server, &c, id), 200, "");
-                }
-            } else {
-                assert!(!p.contains_key("$attachments"));
-                answer(socket, 200, "{}");
-            }
-        }
-        finished(&server, &c);
-        assert!(!file.is_some_and(|p| p.exists()), "{mode}");
+}
+
+fn restart(mode: &str) {
+    let mut server = Server::new();
+    server.listener.set_nonblocking(true).unwrap();
+    let dir = server.options.storage_directory.clone().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .arg("panic_log_child")
+        .env(CHILD, mode)
+        .env("LOG_DIR", &dir)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(42));
+    let journal = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().unwrap() == "journal")
+        .unwrap();
+    let journal_text = fs::read_to_string(&journal).unwrap();
+    let mut entry: Value = serde_json::from_str(journal_text.lines().last().unwrap()).unwrap();
+    if mode == "after_veto" {
+        assert!(entry["event"].get("log_id").is_some());
+        fs::write(&journal, format!("{entry}\n")).unwrap();
     }
+    assert_eq!(entry["event"]["props"]["$fatal"], true);
+    let file = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().unwrap() == "gz");
+    assert_eq!(
+        file.is_some(),
+        !matches!(mode, "off" | "busy" | "panic" | "veto"),
+        "{mode}"
+    );
+    server.options.attach_logs = mode != "disabled";
+    server.options.opt_out_by_default = mode == "out";
+    if matches!(mode, "disabled" | "out") {
+        entry["event"]["props"]["$attachments"] = serde_json::json!([{"id":"stale"}]);
+        fs::write(&journal, format!("{entry}\n")).unwrap();
+    }
+    match mode {
+        "missing" => fs::remove_file(file.as_ref().unwrap()).unwrap(),
+        "old" => {
+            entry["event"]["time"] = 1.into();
+            entry["event"]["props"]["$attachments"] = serde_json::json!([{}]);
+            fs::write(&journal, format!("{entry}\n")).unwrap()
+        }
+        "orphan" => fs::write(&journal, []).unwrap(),
+        "legacy" => {
+            fs::write(journal.with_extension("json"),r#"{"distinct_id":"id","pending":[{"event":"snapshot","time":1,"distinct_id":"id","props":{}}],"outbox":[],"dropped":0}"#).unwrap();
+            fs::write(&journal,concat!(r#"{"seq":1,"event":{"event":"journal","time":2,"distinct_id":"id","props":{}}}"#,"\n")).unwrap();
+        }
+        _ => {}
+    }
+    let c = server.client();
+    if mode == "out" {
+        assert_eq!(c.shared().state.lock().unwrap().queue.len(), 0);
+        let saved: Value =
+            serde_json::from_slice(&fs::read(journal.with_extension("json")).unwrap()).unwrap();
+        assert_eq!(saved["pending"], serde_json::json!([]));
+    }
+    if !matches!(mode, "out" | "orphan") {
+        let (socket, bytes) = server.request();
+        let body: Value = serde_json::from_reader(GzDecoder::new(bytes.as_slice())).unwrap();
+        let event = &body["events"][0];
+        assert!(
+            body["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e.get("log_id").is_none())
+        );
+        if mode == "legacy" {
+            assert_eq!(event["event"], "snapshot");
+            assert_eq!(body["events"][1]["event"], "journal");
+        } else {
+            assert_eq!(event["props"]["$fatal"], true);
+        }
+        let p = event["props"].as_object().unwrap();
+        if matches!(mode, "upload" | "reset" | "opt_out" | "after_veto") {
+            assert_eq!(log(&c, p), "first\nsecond");
+            let id = p["$attachments"][0]["id"].as_str().unwrap();
+            if mode == "reset" {
+                c.reset()
+            } else if mode == "opt_out" {
+                c.opt_out()
+            }
+            let response = if mode == "after_veto" {
+                "{}".to_owned()
+            } else {
+                wanted(id)
+            };
+            answer(socket, 200, &response);
+            if mode == "upload" {
+                answer(put(&server, &c, id), 200, "");
+            }
+        } else {
+            assert!(!p.contains_key("$attachments"));
+            answer(socket, 200, "{}");
+        }
+    }
+    finished(&server, &c);
+    assert!(!file.is_some_and(|p| p.exists()), "{mode}");
+}
+
+#[test]
+fn panic_log_after_veto() {
+    restart("after_veto");
+}
+
+#[test]
+fn panic_log_upload() {
+    restart("upload");
+}
+
+#[test]
+fn panic_log_off() {
+    restart("off");
+}
+
+#[test]
+fn panic_log_busy() {
+    restart("busy");
+}
+
+#[test]
+fn panic_log_panic() {
+    restart("panic");
+}
+
+#[test]
+fn panic_log_veto() {
+    restart("veto");
+}
+
+#[test]
+fn panic_log_disabled() {
+    restart("disabled");
+}
+
+#[test]
+fn panic_log_out() {
+    restart("out");
+}
+
+#[test]
+fn panic_log_old() {
+    restart("old");
+}
+
+#[test]
+fn panic_log_missing() {
+    restart("missing");
+}
+
+#[test]
+fn panic_log_reset() {
+    restart("reset");
+}
+
+#[test]
+fn panic_log_opt_out() {
+    restart("opt_out");
+}
+
+#[test]
+fn panic_log_orphan() {
+    restart("orphan");
+}
+
+#[test]
+fn panic_log_legacy() {
+    restart("legacy");
+}
+
+fn linked(count: usize) -> (Server, Vec<PathBuf>) {
+    let mut server = Server::new();
+    server.options.attach_logs = true;
+    let store = Store::open(server.options.storage_directory.clone(), "a&b").unwrap();
+    let mut paths = Vec::new();
+    for i in 1..=count {
+        let id = Uuid::new_v4();
+        let path = store.log_path(id);
+        fs::write(&path, crate::queue::gzip(b"saved").unwrap()).unwrap();
+        paths.push(path);
+        store
+            .append(
+                i as u64,
+                &Event {
+                    event: "$error".into(),
+                    time: now(),
+                    distinct_id: "id".into(),
+                    props: Properties::from_iter([("$fatal".into(), true.into())]),
+                    ttl_days: None,
+                    log_id: Some(id.to_string()),
+                },
+            )
+            .unwrap();
+    }
+    (server, paths)
+}
+fn restored(server: &Server) -> (Client, TcpStream, String, Vec<u8>) {
+    let c = server.client();
+    let (socket, bytes) = server.request();
+    let body: Value = serde_json::from_reader(GzDecoder::new(bytes.as_slice())).unwrap();
+    let event = &body["events"][0];
+    assert!(event.get("log_id").is_none());
+    let props = event["props"].as_object().unwrap();
+    assert_eq!(log(&c, props), "saved");
+    (
+        c,
+        socket,
+        props["$attachments"][0]["id"].as_str().unwrap().into(),
+        bytes,
+    )
+}
+
+#[test]
+fn restored_log_survives_shutdown_before_upload() {
+    let (server, paths) = linked(1);
+    let (c, socket, id, body) = restored(&server);
+    c.hold_worker(true);
+    answer(socket, 503, "");
+    let shared = c.shared();
+    let (mut state, timeout) = shared
+        .changed
+        .wait_timeout_while(shared.state.lock().unwrap(), Duration::from_secs(3), |s| {
+            s.queue.outbox[0].attempts == 0
+        })
+        .unwrap();
+    assert!(!timeout.timed_out());
+    state.queue.outbox[0].due = Instant::now() + Duration::from_secs(3600);
+    drop(state);
+    let worker = c.0.0.clone();
+    drop(c);
+    let start = Instant::now();
+    while Arc::strong_count(&worker) > 1 {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        thread::yield_now();
+    }
+    drop(worker);
+    assert!(paths[0].exists());
+    let (c, socket, relisted, retry) = restored(&server);
+    assert_eq!(body, retry);
+    assert_eq!(id, relisted);
+    answer(socket, 200, &wanted(&id));
+    answer(put(&server, &c, &id), 200, "");
+    finished(&server, &c);
+    assert!(!paths[0].exists());
+}
+
+#[test]
+fn restore_caps_count_and_keeps_links_private() {
+    let (server, paths) = linked(12);
+    let c = server.client();
+    let (socket, bytes) = server.request();
+    let body: Value = serde_json::from_reader(GzDecoder::new(bytes.as_slice())).unwrap();
+    let events = body["events"].as_array().unwrap();
+    assert_eq!(events.len(), 12);
+    for (i, event) in events.iter().enumerate() {
+        assert!(event.get("log_id").is_none());
+        assert_eq!(event["props"].get("$attachments").is_some(), i < 10);
+        assert_eq!(paths[i].exists(), i < 10);
+    }
+    answer(socket, 200, "{}");
+    finished(&server, &c);
+    assert!(paths.iter().all(|p| !p.exists()));
+}
+
+#[test]
+fn restore_rejects_full_props_invalid_ids_and_oversize() {
+    let (server, mut paths) = linked(4);
+    let store = Store::open(server.options.storage_directory.clone(), "a&b").unwrap();
+    let mut q = store.load(&|m| panic!("{m}")).unwrap();
+    q.pending[0]
+        .props
+        .extend((0..254).map(|i| (i.to_string(), true.into())));
+    let nil = store.log_path(Uuid::nil());
+    fs::rename(&paths[1], &nil).unwrap();
+    paths[1] = nil;
+    q.pending[1].log_id = Some(Uuid::nil().to_string());
+    for (path, size) in paths[2..].iter().zip([262145, 5242881]) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+    }
+    let held = attachments::restore(Some(&store), &mut q, true);
+    for (event, path) in q.pending.iter().zip(paths) {
+        assert!(!event.props.contains_key("$attachments"), "{path:?}");
+        assert!(!path.exists());
+    }
+    assert!(held.is_empty());
+}
+
+#[test]
+fn restored_log_deleted_on_batch_rejection_or_unnamed_answer() {
+    for status in [400, 200] {
+        let (server, paths) = linked(1);
+        let (c, socket, _, _) = restored(&server);
+        answer(socket, status, &wanted("other"));
+        finished(&server, &c);
+        assert!(!paths[0].exists());
+    }
+}
+
+#[test]
+fn restored_log_deleted_on_conflict_or_retry_limit() {
+    for status in [409, 503] {
+        let (server, paths) = linked(1);
+        let (c, socket, id, _) = restored(&server);
+        answer(socket, 200, &wanted(&id));
+        if status == 503 {
+            for i in 1..5 {
+                let socket = put(&server, &c, &id);
+                c.hold_worker(true);
+                answer(socket, status, "");
+                c.shared().advance_upload(&id, i);
+                assert!(paths[0].exists());
+                c.hold_worker(false);
+            }
+        }
+        answer(put(&server, &c, &id), status, "");
+        finished(&server, &c);
+        assert!(!paths[0].exists());
+    }
+}
+
+#[test]
+fn restored_log_deleted_on_expiry() {
+    let (server, paths) = linked(1);
+    let (c, socket, id, _) = restored(&server);
+    c.shared()
+        .held
+        .lock()
+        .unwrap()
+        .get_mut(&id)
+        .unwrap()
+        .captured -= Duration::from_secs(86400);
+    answer(socket, 200, &wanted(&id));
+    finished(&server, &c);
+    assert!(!paths[0].exists());
 }

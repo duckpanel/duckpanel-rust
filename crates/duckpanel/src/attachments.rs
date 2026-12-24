@@ -224,8 +224,8 @@ fn encode(info: AttachmentInfo) -> Option<Vec<u8>> {
     }
     crate::queue::gzip(lines.join("\n").as_bytes()).ok()
 }
-impl Drop for Held {
-    fn drop(&mut self) {
+impl Held {
+    fn delete_file(&self) {
         if let Some(path) = &self.file {
             let _ = fs::remove_file(path);
         }
@@ -239,63 +239,69 @@ pub(super) fn restore(
 ) -> HashMap<String, Held> {
     let mut held = HashMap::new();
     let Some(store) = store else { return held };
-    let mut budget = MAX_BYTES;
+    let load = |id: &str, time: i64, held: &HashMap<String, Held>| -> Option<Held> {
+        if !enabled || held.len() >= MAX_HELD || held.contains_key(id) {
+            return None;
+        }
+        let uuid = Uuid::parse_str(id).ok()?;
+        if uuid.to_string() != id || uuid.get_version_num() != 4 {
+            return None;
+        }
+        let captured = UNIX_EPOCH.checked_add(Duration::from_millis(time.try_into().ok()?))?;
+        if captured.elapsed().unwrap_or_default() >= LIFETIME {
+            return None;
+        }
+        let path = store.log_path(uuid);
+        let limit =
+            (MAX_BYTES - held.values().map(|h| h.bytes.len()).sum::<usize>()).min(262144) as u64;
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > limit {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(&path)
+            .ok()?
+            .take(limit + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.is_empty() || bytes.len() as u64 > limit {
+            return None;
+        }
+        Some(Held {
+            bytes,
+            captured,
+            content_type: "text/plain",
+            file: Some(path),
+            attempts: 0,
+            wanted: None,
+        })
+    };
+    // Retries must keep their exact wire bytes. Reconnect the local upload state.
+    for batch in &mut queue.outbox {
+        for (id, time) in &batch.panic_logs {
+            if let Some(item) = load(id, *time, &held) {
+                batch.attachment_ids.push(id.clone());
+                held.insert(id.clone(), item);
+            }
+        }
+    }
     for event in &mut queue.pending {
         let Some(id) = event.log_id.as_ref() else {
             continue;
         };
         event.props.remove("$attachments");
-        if !enabled || held.len() >= MAX_HELD || held.contains_key(id) {
-            continue;
-        }
-        let Ok(uuid) = Uuid::parse_str(id) else {
+        let Some(item) = load(id, event.time, &held) else {
             continue;
         };
-        if uuid.to_string() != *id || uuid.get_version_num() != 4 {
-            continue;
-        }
-        let Some(captured) = u64::try_from(event.time)
-            .ok()
-            .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms)))
-        else {
-            continue;
-        };
-        if captured.elapsed().unwrap_or_default() >= LIFETIME {
-            continue;
-        }
-        let path = store.log_path(uuid);
-        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= budget as u64) {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        if fs::File::open(&path)
-            .and_then(|f| f.take(budget as u64 + 1).read_to_end(&mut bytes))
-            .is_err()
-            || bytes.is_empty()
-            || bytes.len() > budget
-        {
-            continue;
-        }
         event.props.insert(
             "$attachments".into(),
-            json!([{"id":id,"kind":"log","bytes":bytes.len()}]),
+            json!([{"id":id,"kind":"log","bytes":item.bytes.len()}]),
         );
         if event.props.len() > 255 || errors::size(&event.props) > errors::MAX {
             event.props.remove("$attachments");
             continue;
         }
-        budget -= bytes.len();
-        held.insert(
-            id.clone(),
-            Held {
-                bytes,
-                captured,
-                content_type: "text/plain",
-                file: Some(path),
-                attempts: 0,
-                wanted: None,
-            },
-        );
+        held.insert(id.clone(), item);
     }
     store.prune_logs(|id| held.contains_key(id));
     held
@@ -430,14 +436,21 @@ impl Shared {
                 if let Some(log) = held.get_mut(id) {
                     log.wanted = Some((token.into(), Instant::now()));
                 }
-            } else {
-                held.remove(id);
+            } else if let Some(h) = held.remove(id) {
+                h.delete_file();
             }
         }
     }
     pub(super) fn next_attachment(&self, now: Instant) -> Option<Instant> {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        held.retain(|_, h| !h.remaining().is_zero());
+        held.retain(|_, h| {
+            if h.remaining().is_zero() {
+                h.delete_file();
+                false
+            } else {
+                true
+            }
+        });
         held.values()
             .map(|h| {
                 let expires = now + h.remaining();
@@ -474,6 +487,7 @@ impl Shared {
                 Instant::now() + crate::transport::backoff(h.attempts - 1),
             ));
         } else {
+            h.delete_file();
             held.remove(&id);
         }
     }

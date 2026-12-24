@@ -220,18 +220,23 @@ fn execute(c: &Value, adapter: &mut Adapter) -> Result<Value, &'static str> {
             client!().run_due();
         }
         "attachment_source" => {
+            // Each scenario supplies one source immediately after init. The current
+            // ring receives it once, and later clients replay only the latest source.
             adapter.lines = c.get("log").map(decode).transpose()?.unwrap_or_default();
             if let Some(client) = &adapter.client {
                 adapter.feed(client);
             }
         }
         "mark_no_capture" => {}
-        "screen" => {
-            let name = string("name")?;
-            client!().screen(name);
-            adapter.screen = Some(name.into());
+        "screen" | "route" => {
+            let name = if cmd == "route" {
+                duckpanel::route_name(string("path")?)
+            } else {
+                string("name")?.to_owned()
+            };
+            client!().screen(&name);
+            adapter.screen = Some(name);
         }
-        "route" => client!().screen(&duckpanel::route_name(string("path")?)),
         "time" => client!().time(string("name")?),
         "time_end" => client!().time_end(string("name")?, props("props")?),
         "flush" | "background" => {
@@ -262,4 +267,25 @@ fn execute(c: &Value, adapter: &mut Adapter) -> Result<Value, &'static str> {
         _ => return Err("unknown command"),
     }
     Ok(Value::Null)
+}
+
+#[test]
+fn route_is_remembered_for_panic_capture() {
+    let mut adapter = Adapter::default();
+    let path = "/items/123";
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("route-test-{}", std::process::id()));
+    adapter.start(
+        "test",
+        Options {
+            storage_directory: Some(dir.clone()),
+            endpoint: "http://127.0.0.1:0".into(),
+            ..Default::default()
+        },
+    );
+    execute(&json!({"cmd":"route","path":path}), &mut adapter).unwrap();
+    drop(adapter.client.take());
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(adapter.screen, Some(duckpanel::route_name(path)));
 }
