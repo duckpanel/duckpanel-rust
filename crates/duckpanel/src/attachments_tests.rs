@@ -66,6 +66,67 @@ fn eligibility_and_limits() {
     assert!(!report(&c, false, "full").contains_key("$attachments"));
 }
 #[test]
+fn writer_lines() {
+    let c = client(options());
+    let writer = c.log_writer();
+    for x in 0..10 {
+        writeln!(writer.clone(), "{x}").unwrap();
+    }
+    assert_eq!(c.shared().logs.lock().unwrap().len(), 10);
+    assert_eq!(
+        log(&c, &report(&c, false, "lines")),
+        "0\n1\n2\n3\n4\n5\n6\n7\n8\n9"
+    );
+}
+
+#[test]
+fn writer_chunks() {
+    struct Chunks;
+    impl std::fmt::Display for Chunks {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("one")?;
+            f.write_str(" two")?;
+            f.write_str(" three")
+        }
+    }
+    let c = client(options());
+    writeln!(c.log_writer(), "{Chunks}").unwrap();
+    assert_eq!(log(&c, &report(&c, false, "chunks")), "one two three");
+}
+
+#[test]
+fn writer_tails() {
+    let c = client(options());
+    let mut a = c.log_writer();
+    write!(a, "a").unwrap();
+    let mut b = a.clone();
+    write!(b, "b").unwrap();
+    assert!(c.shared().logs.lock().unwrap().is_empty());
+    writeln!(a, "1").unwrap();
+    write!(b, "2").unwrap();
+    drop(b);
+    write!(a, "last").unwrap();
+    a.flush().unwrap();
+    assert_eq!(log(&c, &report(&c, false, "tails")), "a1\nb2\nlast");
+}
+
+#[test]
+fn writer_limit() {
+    let c = client(options());
+    let mut w = c.log_writer();
+    for _ in 0..100 {
+        w.write_all(&[b'x'; 2048]).unwrap();
+    }
+    assert!(c.shared().logs.lock().unwrap().is_empty());
+    assert!(w.tail.len() <= 2048 + 3);
+    w.write_all(b"end\nnext\n").unwrap();
+    assert_eq!(
+        log(&c, &report(&c, false, "limit")),
+        format!("{}\nnext", "x".repeat(2048))
+    );
+}
+
+#[test]
 fn writer_and_consent() {
     let mut w = LogWriter::new();
     w.write_all(b"before").unwrap();
@@ -268,6 +329,7 @@ fn first_binding_respects_initial_consent() {
     first.record_log("private");
     first.opt_in();
     writer.write_all(b"allowed").unwrap();
+    writer.flush().unwrap();
     assert_eq!(log(&first, &report(&first, false, "first")), "allowed");
     assert!(!report(&second, false, "second").contains_key("$attachments"));
 }

@@ -48,26 +48,65 @@ pub struct AttachmentInfo {
 /// Return true to retain the attachment.
 pub type BeforeAttachment = Arc<dyn Fn(&mut AttachmentInfo) -> bool + Send + Sync>;
 
-/// A cloneable application log sink. Each write ends a record.
-#[derive(Clone, Default)]
-pub struct LogWriter(Arc<OnceLock<Weak<Handle>>>);
+/// A cloneable application log sink. Each line ends a record.
+/// An unfinished line is recorded on flush or when the writer is dropped.
+#[derive(Default)]
+pub struct LogWriter {
+    binding: Arc<OnceLock<Weak<Handle>>>,
+    pub(super) tail: Vec<u8>,
+}
+impl Clone for LogWriter {
+    fn clone(&self) -> Self {
+        Self {
+            binding: self.binding.clone(),
+            tail: Vec::new(),
+        }
+    }
+}
+impl Drop for LogWriter {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
 impl LogWriter {
     /// Create an unbound writer. Writes are discarded until client initialization.
     pub fn new() -> Self {
         Self::default()
     }
     pub(super) fn bind(&self, c: &Client) {
-        let _ = self.0.set(Arc::downgrade(&c.0));
+        let _ = self.binding.set(Arc::downgrade(&c.0));
     }
 }
 impl Write for LogWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if let Some(handle) = self.0.get().and_then(Weak::upgrade) {
-            Client(handle).record_bytes(buf);
+        let Some(handle) = self.binding.get().and_then(Weak::upgrade) else {
+            return Ok(buf.len());
+        };
+        let client = Client(handle);
+        let shared = client.shared();
+        if !shared.options.attach_logs || shared.opted_out.load(Ordering::Acquire) {
+            self.tail.clear();
+            return Ok(buf.len());
+        }
+        for part in buf.split_inclusive(|b| *b == b'\n') {
+            // Match record_bytes' lookahead for a scalar crossing the cut.
+            let remaining = LINE_BYTES + 3 - self.tail.len();
+            self.tail
+                .extend_from_slice(&part[..remaining.min(part.len())]);
+            if part.ends_with(b"\n") {
+                client.record_bytes(&self.tail);
+                self.tail.clear();
+            }
         }
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
+        if !self.tail.is_empty() {
+            if let Some(handle) = self.binding.get().and_then(Weak::upgrade) {
+                Client(handle).record_bytes(&self.tail);
+            }
+            self.tail.clear();
+        }
         Ok(())
     }
 }

@@ -120,6 +120,7 @@ fn run_with_writer(
     })
     .insert_resource(FallbackErrorHandler(previous));
     writer.write_all(b"loading").unwrap();
+    writer.flush().unwrap();
     app.update();
     exercise(&mut app);
     // Wait for the error or requested upload. Flushing early would cancel a pending image.
