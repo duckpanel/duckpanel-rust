@@ -360,7 +360,7 @@ pub(super) fn install(shared: &Arc<Shared>) {
         std::panic::set_hook(Box::new(move |info| {
             // A panic that cannot unwind aborts right after this hook: the
             // native handler must not report that SIGABRT as a second crash.
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(duckpanel_native)]
             crate::native::note_panic();
             if CAPTURING
                 .try_with(|flag| !flag.replace(true))
@@ -374,7 +374,7 @@ pub(super) fn install(shared: &Arc<Shared>) {
                 let _ = CAPTURING.try_with(|flag| flag.set(false));
             }
             previous(info);
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(duckpanel_native)]
             crate::native::note_panic();
         }));
     });
@@ -605,6 +605,6 @@ pub(super) fn build_report(
     Some((p, key))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(duckpanel_native)]
 #[path = "recovery.rs"]
 mod recovery;

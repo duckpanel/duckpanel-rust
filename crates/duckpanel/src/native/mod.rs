@@ -277,7 +277,7 @@ use apple as platform;
 use linux as platform;
 mod signal;
 #[cfg(debug_assertions)]
-pub use signal::fault_after_record;
+pub use signal::fault_between_writes;
 pub use signal::trigger_crash;
 pub(crate) use signal::{LIMIT, MAGIC, Owner, install, note_panic, publish};
 

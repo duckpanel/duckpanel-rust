@@ -79,3 +79,16 @@ fn details_read_without_lock() {
     table.version.fetch_add(1, SeqCst);
     assert!(table.details(0).is_none());
 }
+
+#[test]
+fn stack_overflow_needs_the_fault_near_sp() {
+    let (low, sp) = (0x10_0000_0000, 0x10_0000_2000);
+    // In the guard area and right below sp: an overflow.
+    assert!(apple::stack_overflow(low - 8, low, low + 64));
+    assert!(apple::stack_overflow(low + 0x100, low, sp));
+    // In the guard area but far from sp: a wild pointer.
+    assert!(!apple::stack_overflow(low + 0x100, low, low + 0x40_0000));
+    // Near sp but nowhere near the guard area.
+    let high = low + 0x10_0000;
+    assert!(!apple::stack_overflow(high - 16, low, high));
+}

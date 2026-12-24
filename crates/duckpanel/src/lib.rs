@@ -1,8 +1,8 @@
 #![deny(unsafe_code)]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(duckpanel_native)]
 #[allow(unsafe_code)]
 mod native;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(duckpanel_native)]
 #[allow(dead_code)]
 mod stack;
 pub const SDK_NAME: &str = "rust";
@@ -112,12 +112,12 @@ pub fn resolve_endpoint(value: Option<&serde_json::Value>) -> Result<&str, &'sta
 mod pixels;
 pub use pixels::{Rect, Regions, encode_screenshot};
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, duckpanel_native, target_os = "macos"))]
 mod native_tests;
 
-#[cfg(all(debug_assertions, any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(debug_assertions, duckpanel_native))]
 #[doc(hidden)]
-pub use native::fault_after_record;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use native::fault_between_writes;
+#[cfg(duckpanel_native)]
 #[doc(hidden)]
 pub use native::trigger_crash;

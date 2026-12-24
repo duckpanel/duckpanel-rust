@@ -2,14 +2,14 @@
 // DUCKPANEL_CHILD=<case>, the child crashes, and the parent checks how it died
 // and what a fresh client sends on the next launch. A custom harness (no
 // libtest) so that one case can overflow the process's real main thread.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(duckpanel_native, target_os = "macos")))]
 fn main() {}
-#[cfg(target_os = "macos")]
+#[cfg(all(duckpanel_native, target_os = "macos"))]
 fn main() {
     cases::run()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(duckpanel_native, target_os = "macos"))]
 mod cases {
     use duckpanel::{Client, Options, ServerClient, ServerOptions};
     use serde_json::Value;
@@ -222,7 +222,7 @@ mod cases {
                 thread::spawn(|| overflow(usize::MAX)).join().unwrap();
             }
             #[cfg(debug_assertions)]
-            "fault" => duckpanel::fault_after_record(),
+            "fault" => duckpanel::fault_between_writes(),
             _ => {}
         }
         crash_here()
@@ -416,6 +416,11 @@ mod cases {
             }
             if case == "segv" {
                 check_segv(p);
+            }
+            // The fault comes between the two writes: only frame 0 is saved.
+            if case == "fault" {
+                assert_eq!(p["$frames"].as_array().unwrap().len(), 1);
+                assert_eq!(p["$frames"][0]["in_app"], true);
             }
         }
     }

@@ -1,12 +1,17 @@
-// The crash record, written once by the signal handler and parsed at the next
-// launch. ASCII lines ending in '\n'; every number is 16 lower-case hex digits
-// followed by one space.
+// The crash record, written by the signal handler in two writes and parsed at
+// the next launch. ASCII lines ending in '\n'; every number is 16 lower-case
+// hex digits followed by one space. The first write holds nothing that can
+// fault to collect; the second holds the frame-pointer walk. A record whose
+// second part is missing is still a report, with frame 0 only.
 //
-//   duckpanel-native 1
+//   duckpanel-native 1                     first write
 //   <signal> <si_code> <fault address> <wall-clock ms> <stack overflow 0|1>
 //   <context JSON as published, or empty>
-//   F<address> <slot>                                    per frame, pc first, at most 100
-//   M<slot> <base> <in_app 0|1> <arm64 0|1> <name hex>:<debug id hex>   per module used
+//   F<pc> <slot>
+//   M<slot> <base> <in_app 0|1> <arm64 0|1> <name hex>:<debug id hex>
+//   .
+//   F<address> <slot>                      second write: up to 99 more frames,
+//   M<slot> ...                            then the modules not written yet
 //   .
 use super::*;
 use libc::*;
@@ -167,7 +172,16 @@ impl Drop for Owner {
 struct Record<'a> {
     bytes: &'a mut [u8],
     len: usize,
+    // The table slots of the modules used so far, in first-use order.
+    slots: [usize; 50],
+    frames: usize,
 }
+// Pointer-authentication bits on arm64 macOS.
+const MASK: u64 = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+    (1 << 47) - 1
+} else {
+    u64::MAX
+};
 impl Record<'_> {
     fn byte(&mut self, b: u8) {
         if let Some(out) = self.bytes.get_mut(self.len) {
@@ -186,7 +200,12 @@ impl Record<'_> {
         }
         self.byte(b' ')
     }
-    fn save(&mut self, sig: i32, code: i32, fault: u64, r: &Registers) {
+    fn end(&mut self) {
+        self.byte(b'.');
+        self.byte(b'\n');
+    }
+    // The first write: no stack memory is read.
+    fn first(&mut self, sig: i32, code: i32, fault: u64, r: &Registers) {
         for &b in MAGIC.as_bytes() {
             self.byte(b)
         }
@@ -208,41 +227,22 @@ impl Record<'_> {
             self.len = start
         }
         self.byte(b'\n');
-        self.frames(r);
-        self.byte(b'.');
-        self.byte(b'\n');
-    }
-    fn frames(&mut self, r: &Registers) {
         let start = self.len;
         let version = generation();
-        let mut slots = [usize::MAX; 50];
-        let mut count = 0;
-        let mut frame = |addr: u64| {
-            if count >= 100 {
-                return;
-            }
-            let Some(slot) = find(addr) else { return };
-            if !slots.contains(&slot) {
-                // A 51st distinct module is dropped.
-                let Some(free) = slots.iter_mut().find(|s| **s == usize::MAX) else {
-                    return;
-                };
-                *free = slot;
-            }
-            self.byte(b'F');
-            self.num(addr);
-            self.num(slot as u64);
-            self.byte(b'\n');
-            count += 1;
-        };
-        // Pointer-authentication bits on arm64 macOS.
-        let mask = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
-            (1 << 47) - 1
-        } else {
-            u64::MAX
-        };
-        frame(r.pc & mask);
-        let mut lr = r.lr & mask;
+        self.frame(r.pc & MASK);
+        if !self.modules(0) || version != generation() {
+            self.len = start;
+            self.slots = [usize::MAX; 50];
+            self.frames = 0;
+        }
+        self.end();
+    }
+    // The second write: the frame-pointer walk.
+    fn rest(&mut self, r: &Registers) {
+        self.len = 0;
+        let written = self.used();
+        let version = generation();
+        let mut lr = r.lr & MASK;
         let mut fp = r.fp;
         for _ in 0..100 {
             if fp % 8 != 0 || fp < r.low || fp > r.high.saturating_sub(16) {
@@ -254,23 +254,54 @@ impl Record<'_> {
                 break;
             };
             // arm64: a leaf's return address is only in lr.
-            if lr != 0 && lr != ret & mask {
-                frame(lr)
+            if lr != 0 && lr != ret & MASK {
+                self.frame(lr)
             }
             lr = 0;
-            frame(ret & mask);
+            self.frame(ret & MASK);
             if next <= fp {
                 break;
             }
             fp = next;
         }
         if lr != 0 {
-            frame(lr)
+            self.frame(lr)
         }
-        for slot in slots.into_iter().take_while(|s| *s != usize::MAX) {
-            let Some((base, d)) = details(slot) else {
-                self.len = start;
+        // The table changed while we read it: slots may not match. No frames.
+        if !self.modules(written) || version != generation() {
+            self.len = 0
+        }
+        self.end();
+    }
+    fn used(&self) -> usize {
+        self.slots.iter().take_while(|s| **s != usize::MAX).count()
+    }
+    fn frame(&mut self, addr: u64) {
+        if self.frames >= 100 {
+            return;
+        }
+        let Some(slot) = find(addr) else { return };
+        if !self.slots.contains(&slot) {
+            // A 51st distinct module is dropped.
+            let Some(free) = self.slots.iter_mut().find(|s| **s == usize::MAX) else {
                 return;
+            };
+            *free = slot;
+        }
+        self.byte(b'F');
+        self.num(addr);
+        self.num(slot as u64);
+        self.byte(b'\n');
+        self.frames += 1;
+    }
+    // M lines for the modules used after the first `from`.
+    fn modules(&mut self, from: usize) -> bool {
+        for slot in self.slots.into_iter().skip(from) {
+            if slot == usize::MAX {
+                break;
+            }
+            let Some((base, d)) = details(slot) else {
+                return false;
             };
             self.byte(b'M');
             for n in [slot as u64, base, d.in_app as u64, d.arm64 as u64] {
@@ -285,18 +316,15 @@ impl Record<'_> {
             }
             self.byte(b'\n');
         }
-        // The table changed while we read it: slots may not match. No frames.
-        if version != generation() {
-            self.len = start
-        }
+        true
     }
 }
 
 #[cfg(debug_assertions)]
 static FAULT: AtomicBool = AtomicBool::new(false);
-/// Debug builds only: the handler faults right after writing its record.
+/// Debug builds only: the handler faults between its two writes.
 #[cfg(debug_assertions)]
-pub fn fault_after_record() {
+pub fn fault_between_writes() {
     FAULT.store(true, SeqCst)
 }
 
@@ -388,14 +416,19 @@ fn write_record(fd: i32, sig: i32, info: *mut siginfo_t, uc: *mut c_void) {
         let mut record = Record {
             bytes: &mut *GLOBALS.record.get(),
             len: 0,
+            slots: [usize::MAX; 50],
+            frames: 0,
         };
-        record.save(sig, code, fault, &registers);
+        record.first(sig, code, fault, &registers);
         write(fd, record.bytes.as_ptr().cast(), record.len);
         fsync(fd);
-    }
-    #[cfg(debug_assertions)]
-    if FAULT.load(SeqCst) {
-        trigger_crash()
+        #[cfg(debug_assertions)]
+        if FAULT.load(SeqCst) {
+            trigger_crash()
+        }
+        record.rest(&registers);
+        write(fd, record.bytes.as_ptr().cast(), record.len);
+        fsync(fd);
     }
 }
 

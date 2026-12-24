@@ -136,10 +136,7 @@ pub(super) unsafe fn registers(uc: *mut libc::c_void, fault: u64) -> Registers {
             fp: m.fp,
             low,
             high,
-            // The guard page lies below a std::thread's reported stack, but is
-            // the lowest page of the main thread's. Frames up to 64 KiB may
-            // skip past it.
-            overflow: fault >= low.saturating_sub(65536) && fault < low.saturating_add(16384),
+            overflow: stack_overflow(fault, low, m.sp),
             #[cfg(target_arch = "aarch64")]
             lr: m.lr,
             #[cfg(target_arch = "x86_64")]
@@ -152,3 +149,12 @@ pub(super) unsafe fn pair(fp: u64) -> Option<[u64; 2]> {
     unsafe { Some((fp as *const [u64; 2]).read()) }
 }
 pub(super) fn prepare() {}
+
+// The guard page lies below a std::thread's reported stack, but is the lowest
+// page of the main thread's. Frames up to 64 KiB may skip past it. An overflow
+// also faults next to sp; a wild pointer near the stack's bottom does not.
+pub(super) fn stack_overflow(fault: u64, low: u64, sp: u64) -> bool {
+    let guard = fault >= low.saturating_sub(65536) && fault < low.saturating_add(16384);
+    let near_sp = fault >= sp.saturating_sub(65536) && fault <= sp.saturating_add(16384);
+    guard && near_sp
+}

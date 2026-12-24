@@ -7,18 +7,15 @@ const TIME: u64 = 1_700_000_000_123;
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
-fn record(version: &str, overflow: u64, context: &str) -> Vec<u8> {
-    let n = |v: u64| format!("{v:016x} ");
+fn n(v: u64) -> String {
+    format!("{v:016x} ")
+}
+// The first write: header, context, the pc and its module.
+fn first(version: &str, overflow: u64, context: &str) -> String {
+    let header = [libc::SIGSEGV as u64, 2, 8, TIME, overflow].map(n).concat();
     format!(
-        "duckpanel-native {version}\n{}{}{}{}{}\n{context}\nF{}{}\nF{}{}\nM{}{}{}{}{}:{}\n.\n",
-        n(libc::SIGSEGV as u64),
-        n(2),
-        n(8),
-        n(TIME),
-        n(overflow),
+        "duckpanel-native {version}\n{header}\n{context}\nF{}{}\nM{}{}{}{}{}:{}\n.\n",
         n(0x1_0000_1234),
-        n(7),
-        n(0x1_0000_0042),
         n(7),
         n(7),
         n(0x1_0000_0000),
@@ -27,7 +24,24 @@ fn record(version: &str, overflow: u64, context: &str) -> Vec<u8> {
         hex(b"game"),
         hex(&[0xab; 16]),
     )
-    .into_bytes()
+}
+// The second write: the walked frames and the modules not written yet.
+fn second() -> String {
+    format!(
+        "F{}{}\nF{}{}\nM{}{}{}{}{}:\n.\n",
+        n(0x1_0000_0042),
+        n(7),
+        n(0x2_0000_0010),
+        n(9),
+        n(9),
+        n(0x2_0000_0000),
+        n(0),
+        n(1),
+        hex(b"libfoo.dylib"),
+    )
+}
+fn record(version: &str, overflow: u64, context: &str) -> Vec<u8> {
+    (first(version, overflow, context) + &second()).into_bytes()
 }
 const CONTEXT: &str = r#"{"$screen_name":"Play","$session_id":"s1","$app_version":"2.0","$release":"r1","$trail":[{"t":1,"kind":"screen","message":"Play"}]}"#;
 
@@ -51,7 +65,8 @@ fn parses_a_record() {
         p["$frames"],
         json!([
             {"kind":"native","addr":"0x100001234","module":0,"in_app":true},
-            {"kind":"native","addr":"0x100000042","module":0,"in_app":true}
+            {"kind":"native","addr":"0x100000042","module":0,"in_app":true},
+            {"kind":"native","addr":"0x200000010","module":1,"in_app":false}
         ])
     );
     let id = if cfg!(target_os = "macos") {
@@ -61,10 +76,26 @@ fn parses_a_record() {
     };
     assert_eq!(
         p["$modules"],
-        json!([{"name":"game","base":"0x100000000","debug_id":id,"arch":"arm64"}])
+        json!([
+            {"name":"game","base":"0x100000000","debug_id":id,"arch":"arm64"},
+            {"name":"libfoo.dylib","base":"0x200000000","arch":"arm64"}
+        ])
     );
     let (_, p) = parse(&record("1", 1, CONTEXT)).unwrap();
     assert_eq!(p["$error_message"], "Stack overflow");
+}
+
+#[test]
+fn the_first_write_alone_gives_frame_zero() {
+    let whole = record("1", 0, CONTEXT);
+    let cut = whole.len() - 2;
+    for bytes in [first("1", 0, CONTEXT).into_bytes(), whole[..cut].to_vec()] {
+        let (_, p) = parse(&bytes).unwrap();
+        assert_eq!(p["$error_type"], "SIGSEGV");
+        assert_eq!(p["$frames"].as_array().unwrap().len(), 1);
+        assert_eq!(p["$frames"][0]["addr"], "0x100001234");
+        assert_eq!(p["$modules"].as_array().unwrap().len(), 1);
+    }
 }
 
 #[test]
@@ -79,6 +110,7 @@ fn missing_context_gives_an_empty_trail() {
 #[test]
 fn rejects_bad_records() {
     let good = record("1", 0, CONTEXT);
+    let part = first("1", 0, CONTEXT).into_bytes();
     let mut magic = good.clone();
     magic[0] = b'D';
     let mut flag = good.clone();
@@ -88,8 +120,8 @@ fn rejects_bad_records() {
         vec![],
         magic,
         record("2", 0, CONTEXT),
-        good[..good.len() - 2].to_vec(),
-        good[..good.len() / 2].to_vec(),
+        part[..part.len() - 2].to_vec(),
+        part[..part.len() / 2].to_vec(),
         flag,
         vec![0xff; 64],
     ] {

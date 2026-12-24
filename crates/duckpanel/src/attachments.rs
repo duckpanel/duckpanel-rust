@@ -759,7 +759,7 @@ impl Shared {
         let mut crumb = json!({"t":event.time,"kind":"event","message":"$error","data":{}});
         errors::fit_crumb(&mut crumb);
         state.push_crumb(crumb);
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(duckpanel_native)]
         self.publish_native(state);
         self.enqueue(state, event);
     }

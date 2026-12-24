@@ -40,3 +40,24 @@ fn exact_budget() {
     trim(&mut p);
     assert!(!p.contains_key("$context"));
 }
+
+#[cfg(not(duckpanel_native))]
+#[test]
+fn native_crashes_unavailable_warns() {
+    let server = crate::delivery_tests::Server::new();
+    let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let w = warnings.clone();
+    let _client = Client::new(
+        "a&b",
+        Options {
+            native_crashes: Some(true),
+            logger: Arc::new(move |m| w.lock().unwrap().push(m.to_owned())),
+            ..server.options.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        *warnings.lock().unwrap(),
+        ["duckpanel: native crash capture is not available on this platform"]
+    );
+}

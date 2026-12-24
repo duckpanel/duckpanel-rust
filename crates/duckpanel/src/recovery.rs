@@ -233,40 +233,12 @@ fn decode(s: &str, max: usize) -> Option<Vec<u8>> {
         .map(|b| u8::from_str_radix(std::str::from_utf8(b).ok()?, 16).ok())
         .collect()
 }
-fn parse(bytes: &[u8]) -> Option<(i64, Properties)> {
-    if bytes.len() > 32768 {
-        return None;
-    }
-    let mut lines = std::str::from_utf8(bytes)
-        .ok()?
-        .strip_prefix(native::MAGIC)?
-        .strip_suffix(".\n")?
-        .split_terminator('\n');
-    let mut header = lines.next()?.split_ascii_whitespace();
-    let (kind, message) = match i32::try_from(num(header.next()?)?).ok()? {
-        libc::SIGSEGV => ("SIGSEGV", "Invalid memory access"),
-        libc::SIGBUS => ("SIGBUS", "Bus error"),
-        libc::SIGILL => ("SIGILL", "Illegal instruction"),
-        libc::SIGFPE => ("SIGFPE", "Arithmetic exception"),
-        libc::SIGABRT => ("SIGABRT", "Abort"),
-        libc::SIGTRAP => ("SIGTRAP", "Trace or breakpoint trap"),
-        libc::SIGSYS => ("SIGSYS", "Bad system call"),
-        _ => return None,
-    };
-    num(header.next()?)?;
-    num(header.next()?)?;
-    let time = i64::try_from(num(header.next()?)?).ok()?;
-    let message = match num(header.next()?)? {
-        0 => message,
-        1 => "Stack overflow",
-        _ => return None,
-    };
-    if header.next().is_some() {
-        return None;
-    }
-    let context: Value = serde_json::from_str(lines.next()?).unwrap_or_default();
-    let mut frames = Vec::new();
-    let mut modules = HashMap::new();
+// F and M lines; every frame must name a module listed so far.
+fn read_lines<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    frames: &mut Vec<(u64, usize)>,
+    modules: &mut HashMap<usize, ModuleInfo>,
+) -> Option<()> {
     for line in lines {
         let (tag, rest) = line.split_at_checked(1)?;
         let mut fields = rest.split_ascii_whitespace();
@@ -315,9 +287,53 @@ fn parse(bytes: &[u8]) -> Option<(i64, Properties)> {
             return None;
         }
     }
-    for (addr, i) in &frames {
+    for (addr, i) in frames.iter() {
         if *addr < modules.get(i)?.base {
             return None;
+        }
+    }
+    Some(())
+}
+fn parse(bytes: &[u8]) -> Option<(i64, Properties)> {
+    if bytes.len() > 32768 {
+        return None;
+    }
+    // The first write must be whole; the second is used only if it is too.
+    let (first, second) = std::str::from_utf8(bytes)
+        .ok()?
+        .strip_prefix(native::MAGIC)?
+        .split_once("\n.\n")?;
+    let mut lines = first.split('\n');
+    let mut header = lines.next()?.split_ascii_whitespace();
+    let (kind, message) = match i32::try_from(num(header.next()?)?).ok()? {
+        libc::SIGSEGV => ("SIGSEGV", "Invalid memory access"),
+        libc::SIGBUS => ("SIGBUS", "Bus error"),
+        libc::SIGILL => ("SIGILL", "Illegal instruction"),
+        libc::SIGFPE => ("SIGFPE", "Arithmetic exception"),
+        libc::SIGABRT => ("SIGABRT", "Abort"),
+        libc::SIGTRAP => ("SIGTRAP", "Trace or breakpoint trap"),
+        libc::SIGSYS => ("SIGSYS", "Bad system call"),
+        _ => return None,
+    };
+    num(header.next()?)?;
+    num(header.next()?)?;
+    let time = i64::try_from(num(header.next()?)?).ok()?;
+    let message = match num(header.next()?)? {
+        0 => message,
+        1 => "Stack overflow",
+        _ => return None,
+    };
+    if header.next().is_some() {
+        return None;
+    }
+    let context: Value = serde_json::from_str(lines.next()?).unwrap_or_default();
+    let mut frames = Vec::new();
+    let mut modules = HashMap::new();
+    read_lines(lines, &mut frames, &mut modules)?;
+    if let Some(rest) = second.strip_suffix(".\n") {
+        let (mut more, mut known) = (frames.clone(), modules.clone());
+        if read_lines(rest.split_terminator('\n'), &mut more, &mut known).is_some() {
+            (frames, modules) = (more, known);
         }
     }
     native::start();

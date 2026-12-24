@@ -214,7 +214,7 @@ enum Snapshot {
 }
 
 struct State {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(duckpanel_native)]
     native: Option<crate::native::Owner>,
     waiting: Option<attachments::Waiting>,
     last_shot: Option<f64>,
@@ -446,7 +446,7 @@ impl Client {
                 watch_frames: false,
                 summary_deadline: None,
                 timers: Vec::new(),
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(duckpanel_native)]
                 native: None,
                 session: Session::new(now()),
                 trail_epoch: 0,
@@ -471,8 +471,14 @@ impl Client {
         if shared.options.capture_errors {
             errors::install(&shared);
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(duckpanel_native)]
         shared.recover_native();
+        #[cfg(not(duckpanel_native))]
+        if shared.options.native_crashes == Some(true) {
+            (shared.options.logger)(
+                "duckpanel: native crash capture is not available on this platform",
+            );
+        }
         let worker = shared.clone();
         if thread::Builder::new()
             .spawn(move || worker.run(transport))
@@ -748,6 +754,7 @@ impl Client {
                     perf.window = Default::default();
                     s.summary_deadline = None;
                 }
+                #[cfg(duckpanel_native)]
                 let changed = s.opted_out != out;
                 s.opted_out = out;
                 shared.opted_out.store(out, Ordering::Release);
@@ -761,7 +768,7 @@ impl Client {
                     s.queue.clear_work();
                     s.deadline = None;
                 }
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(duckpanel_native)]
                 if changed || out {
                     return shared.restart_native(s, true);
                 }
@@ -782,9 +789,9 @@ impl Client {
                 s.session = Session::new(now());
                 s.trail.clear();
                 s.trail_epoch = s.trail_epoch.wrapping_add(1);
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                #[cfg(duckpanel_native)]
                 return self.shared().restart_native(s, false);
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                #[cfg(not(duckpanel_native))]
                 Ok(())
             },
         )
@@ -810,7 +817,7 @@ impl Client {
         drop(perf);
         if !state.opted_out {
             state.push_crumb(serde_json::json!({"t":now(),"kind":"screen","message":name}));
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(duckpanel_native)]
             shared.publish_native(&state);
         }
     }
@@ -954,7 +961,7 @@ impl Client {
         crumb["data"] = Value::Object(caller);
         errors::fit_crumb(&mut crumb);
         state.push_crumb(crumb);
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(duckpanel_native)]
         self.shared().publish_native(state);
         self.shared().deliver_event(state, event, props, ttl, time)
     }
@@ -977,7 +984,7 @@ impl Client {
 }
 impl Drop for Handle {
     fn drop(&mut self) {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(duckpanel_native)]
         self.0.stop_native(
             &mut self.0.state.lock().unwrap_or_else(|e| e.into_inner()),
             false,
@@ -1014,11 +1021,11 @@ impl Shared {
             }
         }
         if !summary {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(duckpanel_native)]
             if state.session.touch(time) {
                 self.publish_native(state);
             }
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            #[cfg(not(duckpanel_native))]
             state.session.touch(time);
             props.insert("$session_id".into(), state.session.id.clone().into());
         }
@@ -1239,7 +1246,7 @@ impl Shared {
     }
     fn run(&self, transport: Transport) {
         let mut state = self.state.lock().unwrap();
-        #[cfg(target_os = "linux")]
+        #[cfg(all(duckpanel_native, target_os = "linux"))]
         let mut refresh = Instant::now();
         let mut prefer_upload = false;
         while !state.stopped {
@@ -1258,7 +1265,7 @@ impl Shared {
             }
             // Linux has no load callback: rescan the loaded modules at most
             // once a second while the crash handler is installed.
-            #[cfg(target_os = "linux")]
+            #[cfg(all(duckpanel_native, target_os = "linux"))]
             if state.native.is_some() && now >= refresh {
                 refresh = now + Duration::from_secs(1);
                 drop(state);
@@ -1266,9 +1273,9 @@ impl Shared {
                 state = self.state.lock().unwrap();
                 continue;
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(all(duckpanel_native, target_os = "linux"))]
             let scan = state.native.as_ref().map(|_| refresh);
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(all(duckpanel_native, target_os = "linux")))]
             let scan: Option<Instant> = None;
             let picture = state.waiting.as_ref().map(|w| w.deadline);
             if picture.is_some_and(|t| t <= now) {
