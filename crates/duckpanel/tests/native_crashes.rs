@@ -2,14 +2,14 @@
 // DUCKPANEL_CHILD=<case>, the child crashes, and the parent checks how it died
 // and what a fresh client sends on the next launch. A custom harness (no
 // libtest) so that one case can overflow the process's real main thread.
-#[cfg(not(all(duckpanel_native, target_os = "macos")))]
+#[cfg(not(duckpanel_native))]
 fn main() {}
-#[cfg(all(duckpanel_native, target_os = "macos"))]
+#[cfg(duckpanel_native)]
 fn main() {
     cases::run()
 }
 
-#[cfg(all(duckpanel_native, target_os = "macos"))]
+#[cfg(duckpanel_native)]
 mod cases {
     use duckpanel::{Client, Options, ServerClient, ServerOptions};
     use serde_json::Value;
@@ -68,6 +68,7 @@ mod cases {
             }
         }
         // The symbol at `offset` into the image holding `crash_here`.
+        #[cfg(target_os = "macos")]
         pub fn symbol(offset: u64) -> String {
             // SAFETY: dladdr fills `d` on success; this binary stays loaded.
             unsafe {
@@ -405,7 +406,10 @@ mod cases {
                     assert_eq!(p["$error_type"], "SIGABRT");
                     assert_eq!(p["$error_message"], "Abort");
                 }
-                "main" | "thread" => {
+                // Only macOS labels a fault in the guard area near sp (Linux
+                // gives SIGSEGV "Invalid memory access"); a thread's
+                // guard page there can raise SIGBUS.
+                "main" | "thread" if cfg!(target_os = "macos") => {
                     assert!(p["$error_type"] == "SIGSEGV" || p["$error_type"] == "SIGBUS");
                     assert_eq!(p["$error_message"], "Stack overflow");
                 }
@@ -433,21 +437,53 @@ mod cases {
         let frame = &p["$frames"][0];
         assert_eq!(frame["in_app"], true);
         let module = &p["$modules"][frame["module"].as_u64().unwrap() as usize];
-        let uuid = Command::new("dwarfdump")
-            .arg("--uuid")
+        // The Mach-O UUID, or the GNU build-id note.
+        let (tool, arg) = if cfg!(target_os = "macos") {
+            ("dwarfdump", "--uuid")
+        } else {
+            ("readelf", "-n")
+        };
+        let out = Command::new(tool)
+            .arg(arg)
             .arg(env::current_exe().unwrap())
             .output()
             .unwrap();
+        assert!(out.status.success(), "{tool}");
         let id = module["debug_id"].as_str().unwrap();
+        assert!(!id.is_empty());
         assert!(
-            String::from_utf8_lossy(&uuid.stdout)
+            String::from_utf8_lossy(&out.stdout)
                 .to_lowercase()
-                .contains(id)
+                .contains(id),
+            "{id}"
         );
         let hex = |v: &Value| {
             u64::from_str_radix(v.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
         };
         let offset = hex(&frame["addr"]) - hex(&module["base"]);
+        #[cfg(target_os = "macos")]
         assert_eq!(action::symbol(offset), "crash_here");
+        // Linux executables keep their own symbols out of the dynamic table,
+        // so dladdr names none: look crash_here up in the full symbol table.
+        #[cfg(target_os = "linux")]
+        {
+            let out = Command::new("readelf")
+                .arg("-sW")
+                .arg(env::current_exe().unwrap())
+                .output()
+                .unwrap();
+            let table = String::from_utf8_lossy(&out.stdout);
+            let fields: Vec<_> = table
+                .lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>())
+                .find(|f| f.len() == 8 && f[7] == "crash_here")
+                .unwrap();
+            let start = u64::from_str_radix(fields[1], 16).unwrap();
+            let size = match fields[2].strip_prefix("0x") {
+                Some(h) => u64::from_str_radix(h, 16).unwrap(),
+                None => fields[2].parse().unwrap(),
+            };
+            assert!((start..start + size).contains(&offset), "{offset:#x}");
+        }
     }
 }

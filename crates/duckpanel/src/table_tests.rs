@@ -1,5 +1,7 @@
 use super::*;
 
+// Mach-O load commands and the macOS slot reuse and overflow rules.
+#[cfg(target_os = "macos")]
 #[test]
 fn command_bounds() {
     let mut uuid = [0u8; 24];
@@ -26,6 +28,8 @@ fn oversized_id_is_absent() {
     );
 }
 
+// Linux rebuilds the whole table on each scan and never removes one image.
+#[cfg(target_os = "macos")]
 #[test]
 fn reuse_dead_slot() {
     let table = Table::new();
@@ -80,6 +84,7 @@ fn details_read_without_lock() {
     assert!(table.details(0).is_none());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn stack_overflow_needs_the_fault_near_sp() {
     let (low, sp) = (0x10_0000_0000, 0x10_0000_2000);

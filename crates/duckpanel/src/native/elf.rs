@@ -1,5 +1,5 @@
 // One PT_NOTE segment per call. A malformed note leaves subsequent segments usable.
-pub(super) fn build_id(mut notes: &[u8]) -> Option<&[u8]> {
+pub(crate) fn build_id(mut notes: &[u8]) -> Option<&[u8]> {
     while notes.len() >= 12 {
         let word = |i| u32::from_ne_bytes(notes[i..i + 4].try_into().unwrap()) as usize;
         let name = word(0);

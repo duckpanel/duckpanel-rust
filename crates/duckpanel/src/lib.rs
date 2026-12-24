@@ -112,7 +112,7 @@ pub fn resolve_endpoint(value: Option<&serde_json::Value>) -> Result<&str, &'sta
 mod pixels;
 pub use pixels::{Rect, Regions, encode_screenshot};
 
-#[cfg(all(test, duckpanel_native, target_os = "macos"))]
+#[cfg(all(test, duckpanel_native))]
 mod native_tests;
 
 #[cfg(all(debug_assertions, duckpanel_native))]

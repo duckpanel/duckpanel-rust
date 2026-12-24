@@ -12,8 +12,6 @@ use std::{
 mod apple;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) use apple::load_test_library;
 
 #[derive(Clone)]
 pub(crate) struct ModuleInfo {
@@ -44,8 +42,8 @@ struct Slot {
     end: AtomicU64,
     details: [AtomicU8; DETAILS],
 }
-#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
-mod elf;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod elf;
 struct Table {
     // Serialises writers (normal context only); readers never take it.
     writer: Mutex<()>,
@@ -267,7 +265,13 @@ pub(crate) fn function_name(addr: u64) -> Option<String> {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
+pub(crate) fn load_test_library(path: &CStr) {
+    // SAFETY: path is NUL-terminated. Keep the handle open for the test process.
+    assert!(!unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW) }.is_null());
+}
+
+#[cfg(test)]
 #[path = "../table_tests.rs"]
 mod table_tests;
 

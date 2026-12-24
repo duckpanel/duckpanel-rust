@@ -1,7 +1,8 @@
 use crate::{native, stack};
 use serde_json::json;
 
-fn disk_uuid() -> String {
+#[cfg(target_os = "macos")]
+fn disk_id() -> String {
     let bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
     let be = |i| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
     let start = match be(0) {
@@ -38,39 +39,70 @@ fn disk_uuid() -> String {
     panic!("missing LC_UUID")
 }
 
+// The GNU build-id of the test binary, read from its PT_NOTE segments on disk.
+#[cfg(target_os = "linux")]
+fn disk_id() -> String {
+    let bytes = std::fs::read("/proc/self/exe").unwrap();
+    assert_eq!(&bytes[..5], b"\x7fELF\x02", "64-bit ELF");
+    let word = |i: usize, n: usize| {
+        let mut b = [0; 8];
+        b[..n].copy_from_slice(&bytes[i..i + n]);
+        u64::from_le_bytes(b) as usize
+    };
+    let (phoff, phentsize, phnum) = (word(0x20, 8), word(0x36, 2), word(0x38, 2));
+    (0..phnum)
+        .map(|i| phoff + i * phentsize)
+        .filter(|&h| word(h, 4) == 4)
+        .find_map(|h| native::elf::build_id(&bytes[word(h + 8, 8)..][..word(h + 32, 8)]))
+        .map(|id| native::format_id(id, false).unwrap())
+        .expect("missing GNU build-id")
+}
+
 #[test]
 fn images() {
     native::start();
     native::refresh();
     let app = native::module(native::find(images as *const () as u64).unwrap()).unwrap();
     assert!(app.in_app);
-    assert_eq!(app.debug_id.unwrap(), disk_uuid());
+    assert_eq!(app.debug_id.unwrap(), disk_id());
     let list = || (0..1024).filter_map(native::module).collect::<Vec<_>>();
     let before = list();
-    assert!(
-        before
-            .iter()
-            .any(|m| m.name == "libsystem_kernel.dylib" && !m.in_app)
-    );
+    let system = if cfg!(target_os = "macos") {
+        "libsystem_kernel.dylib"
+    } else {
+        "libc.so.6"
+    };
+    assert!(before.iter().any(|m| m.name == system && !m.in_app));
     assert!(
         before
             .iter()
             .all(|m| !m.name.contains(['/', '\\']) && m.name.len() <= 63)
     );
-    let path = [
+    #[cfg(target_os = "macos")]
+    let candidates = [
         c"/usr/lib/libz.1.dylib",
         c"/usr/lib/libsqlite3.dylib",
         c"/usr/lib/libbz2.1.0.dylib",
         c"/usr/lib/libxml2.2.dylib",
-    ]
-    .into_iter()
-    .find(|p| {
-        !before
-            .iter()
-            .any(|m| p.to_bytes().ends_with(m.name.as_bytes()))
-    })
-    .unwrap();
+    ];
+    #[cfg(target_os = "linux")]
+    let candidates = [
+        c"libresolv.so.2",
+        c"libz.so.1",
+        c"libanl.so.1",
+        c"libutil.so.1",
+    ];
+    let path = candidates
+        .into_iter()
+        .find(|p| {
+            !before
+                .iter()
+                .any(|m| p.to_bytes().ends_with(m.name.as_bytes()))
+        })
+        .unwrap();
     native::load_test_library(path);
+    // Linux has no load callback: the client rescans, as here.
+    native::refresh();
     assert!(list().len() > before.len());
 }
 
@@ -162,6 +194,7 @@ struct Blocked {
     thread: std::thread::JoinHandle<()>,
 }
 fn blocked() -> Blocked {
+    assert!(native::sampler_ready(|m| panic!("{m}")));
     let (ready, ready_rx) = std::sync::mpsc::channel();
     let (go, go_rx) = std::sync::mpsc::channel();
     let (handle_tx, handle_rx) = std::sync::mpsc::channel();
@@ -176,21 +209,40 @@ fn blocked() -> Blocked {
 impl Blocked {
     // The thread was resumed: it is not suspended and finishes when released.
     fn release(self) {
+        #[cfg(target_os = "macos")]
         assert_eq!(native::suspend_count(&self.handle), 0);
         self.go.send(()).unwrap();
         self.thread.join().unwrap();
     }
 }
 
+// The function holding a return address. Linux executables keep their own
+// symbols out of the dynamic table, so dladdr names none: there, the nearest
+// hang function starting at most 256 bytes before it.
+#[cfg(target_os = "macos")]
+fn name(addr: u64) -> String {
+    native::function_name(addr).unwrap_or_default()
+}
+#[cfg(target_os = "linux")]
+fn name(addr: u64) -> String {
+    let starts = [
+        ("hang_a", hang_a as *const () as u64),
+        ("hang_b", hang_b as *const () as u64),
+        ("hang_c", hang_c as *const () as u64),
+    ];
+    starts
+        .into_iter()
+        .filter(|(_, start)| (*start..start + 256).contains(&addr))
+        .max_by_key(|(_, start)| *start)
+        .map(|(n, _)| n.to_owned())
+        .unwrap_or_default()
+}
+
 #[test]
 fn samples_a_blocked_thread() {
     let b = blocked();
     let stack = native::sample(&b.handle).unwrap();
-    let names: Vec<_> = stack
-        .addresses()
-        .iter()
-        .map(|a| native::function_name(*a).unwrap_or_default())
-        .collect();
+    let names: Vec<_> = stack.addresses().iter().map(|a| name(*a)).collect();
     let at = |f: &str| names.iter().position(|n| n.contains(f)).unwrap();
     assert!(
         at("hang_c") < at("hang_b") && at("hang_b") < at("hang_a"),
@@ -202,6 +254,9 @@ fn samples_a_blocked_thread() {
     b.release();
 }
 
+// The macOS sampler suspends the thread and reads its state from the calling
+// thread, where these per-thread switches apply; Linux walks on the sampled thread.
+#[cfg(target_os = "macos")]
 #[test]
 fn failed_state_read_resumes_the_thread() {
     let b = blocked();
@@ -211,6 +266,7 @@ fn failed_state_read_resumes_the_thread() {
     b.release();
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn bad_frame_pointer_ends_the_walk() {
     let b = blocked();

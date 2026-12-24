@@ -313,3 +313,49 @@ pub(super) fn traced() -> bool {
         })
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A frame chain whose last link points into an unmapped page: the pipe
+    // read fails there and the walk ends without faulting.
+    #[test]
+    fn walk_stops_at_an_unmapped_frame() {
+        prepare();
+        // SAFETY: a fresh private mapping of two pages; the second is unmapped
+        // again, and the first is written only within its bounds.
+        let (words, hole) = unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                2 * page,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(base, libc::MAP_FAILED);
+            let hole = base as u64 + page as u64;
+            assert_eq!(libc::munmap(hole as *mut c_void, page), 0);
+            let words = base.cast::<u64>();
+            let chain = [words as u64 + 16, 0x1111, hole, 0x2222];
+            for (i, w) in chain.into_iter().enumerate() {
+                words.add(i).write(w);
+            }
+            (words as u64, hole)
+        };
+        // SAFETY: the pipe copy cannot fault on an unmapped address.
+        assert_eq!(unsafe { pair(hole) }, None);
+        // SAFETY: as above; this address is mapped.
+        assert_eq!(unsafe { pair(words + 16) }, Some([hole, 0x2222]));
+        let r = Registers {
+            fp: words,
+            high: u64::MAX,
+            ..Default::default()
+        };
+        let mut out = vec![];
+        signal::walk(&r, pair, |a| out.push(a));
+        assert_eq!(out, [0x1111, 0x2222]);
+    }
+}

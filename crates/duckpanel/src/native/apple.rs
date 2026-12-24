@@ -87,12 +87,6 @@ extern "C" fn add(header: *const mach_header, _: isize) {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn load_test_library(path: &CStr) {
-    // SAFETY: path is NUL-terminated. Keep the handle open for the test process.
-    assert!(!unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW) }.is_null());
-}
-
 // Darwin ucontext64 prefix and machine state (exception state precedes thread state).
 #[repr(C)]
 struct Context {
