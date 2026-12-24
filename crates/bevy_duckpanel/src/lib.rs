@@ -268,9 +268,19 @@ struct Frame {
 }
 
 impl Frame {
+    fn active_start(&self) -> Option<f64> {
+        (!self.unfocused && !self.suspended).then_some(self.start)
+    }
+
+    fn previous_start(&self) -> Option<f64> {
+        self.active_start().and(self.last)
+    }
+
     fn start(&mut self, dp: &Duckpanel) {
         self.start = dp.monotonic_ms();
-        dp.active_start.store(self.start.to_bits(), Relaxed);
+        if self.previous_start().is_some() {
+            dp.active_start.store(self.start.to_bits(), Relaxed);
+        }
         self.updates = self.updates.saturating_add(1);
         if self.updates == 2 {
             dp.record_app_start(self.start, false);
@@ -286,11 +296,9 @@ impl Frame {
     }
 
     fn end(&mut self, client: &Client) {
-        if self.unfocused || self.suspended {
-            self.last = None;
-            return;
-        }
-        let Some(last) = self.last.replace(self.start) else {
+        let last = self.previous_start();
+        self.last = self.active_start();
+        let Some(last) = last else {
             return;
         };
         if !client.measures(PerformanceKind::Frames) && !client.measures(PerformanceKind::Hangs) {

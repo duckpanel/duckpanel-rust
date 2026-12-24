@@ -380,6 +380,12 @@ mod hangs {
     }
 
     fn configured_app(dir: &Path, options: Options) -> App {
+        let mut app = unstarted(dir, options);
+        app.update();
+        app
+    }
+
+    fn unstarted(dir: &Path, options: Options) -> App {
         let mut app = App::new();
         app.add_plugins(DuckpanelPlugin {
             key: "test".into(),
@@ -391,8 +397,44 @@ mod hangs {
                 ..options
             },
         });
-        app.update();
         app
+    }
+
+    fn skipped_block(case: &str, prepare: impl FnOnce(&mut App)) {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = directory(case);
+        let mut first = unstarted(&dir, Options::default());
+        prepare(&mut first);
+        first.add_systems(Update, |_: &mut World| stuck(3000));
+        first.update();
+        drop(first);
+        let saved = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|x| x == "hang"));
+        let next = app(&dir);
+        next.world().resource::<Duckpanel>().start_flush();
+        drop(next);
+        let errors = events(&dir, "$error");
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!((saved, errors.len()), (false, 0));
+    }
+
+    #[test]
+    fn skipped_first_update() {
+        skipped_block("first", |_| {});
+    }
+
+    #[test]
+    fn skipped_unfocused_update() {
+        skipped_block("unfocused", |app| {
+            app.update();
+            app.world_mut().write_message(WindowFocused {
+                window: Entity::PLACEHOLDER,
+                focused: false,
+            });
+            app.update();
+        });
     }
 
     #[inline(never)]
