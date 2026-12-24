@@ -137,3 +137,100 @@ fn ids() {
     );
     assert_eq!(native::format_id(&[], false), None);
 }
+
+#[inline(never)]
+fn hang_c(ready: &std::sync::mpsc::Sender<()>, go: &std::sync::mpsc::Receiver<()>) {
+    ready.send(()).unwrap();
+    go.recv().unwrap();
+    std::hint::black_box(());
+}
+#[inline(never)]
+fn hang_b(ready: &std::sync::mpsc::Sender<()>, go: &std::sync::mpsc::Receiver<()>) {
+    hang_c(ready, go);
+    std::hint::black_box(());
+}
+#[inline(never)]
+fn hang_a(ready: &std::sync::mpsc::Sender<()>, go: &std::sync::mpsc::Receiver<()>) {
+    hang_b(ready, go);
+    std::hint::black_box(());
+}
+
+// A helper thread blocked in hang_a → hang_b → hang_c until released.
+struct Blocked {
+    handle: native::ThreadHandle,
+    go: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+fn blocked() -> Blocked {
+    let (ready, ready_rx) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel();
+    let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        handle_tx.send(native::ThreadHandle::current()).unwrap();
+        hang_a(&ready, &go_rx);
+    });
+    let handle = handle_rx.recv().unwrap();
+    ready_rx.recv().unwrap();
+    Blocked { handle, go, thread }
+}
+impl Blocked {
+    // The thread was resumed: it is not suspended and finishes when released.
+    fn release(self) {
+        assert_eq!(native::suspend_count(&self.handle), 0);
+        self.go.send(()).unwrap();
+        self.thread.join().unwrap();
+    }
+}
+
+#[test]
+fn samples_a_blocked_thread() {
+    let b = blocked();
+    let stack = native::sample(&b.handle).unwrap();
+    let names: Vec<_> = stack
+        .addresses()
+        .iter()
+        .map(|a| native::function_name(*a).unwrap_or_default())
+        .collect();
+    let at = |f: &str| names.iter().position(|n| n.contains(f)).unwrap();
+    assert!(
+        at("hang_c") < at("hang_b") && at("hang_b") < at("hang_a"),
+        "{names:?}"
+    );
+    let (frames, modules) = stack::build(stack.addresses());
+    assert!(frames.iter().any(|f| f["in_app"] == true));
+    assert!(!modules.is_empty());
+    b.release();
+}
+
+#[test]
+fn failed_state_read_resumes_the_thread() {
+    let b = blocked();
+    native::test_switch(native::FAIL_STATE, true);
+    assert!(native::sample(&b.handle).is_none());
+    native::test_switch(native::FAIL_STATE, false);
+    b.release();
+}
+
+#[test]
+fn bad_frame_pointer_ends_the_walk() {
+    let b = blocked();
+    native::test_switch(native::BAD_FRAME, true);
+    let stack = native::sample(&b.handle).unwrap();
+    native::test_switch(native::BAD_FRAME, false);
+    // The pc and, on arm64, the link register; nothing walked.
+    assert!(!stack.addresses().is_empty() && stack.addresses().len() <= 2);
+    b.release();
+}
+
+#[test]
+fn refuses_to_sample() {
+    let b = blocked();
+    for switch in [native::CRASHING, native::DEBUGGER] {
+        native::test_switch(switch, true);
+        assert!(native::sample(&b.handle).is_none());
+        native::test_switch(switch, false);
+    }
+    assert!(native::sample(&native::ThreadHandle::current()).is_none());
+    assert!(native::sample(&b.handle).is_some());
+    b.release();
+}

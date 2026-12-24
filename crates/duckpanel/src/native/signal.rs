@@ -26,7 +26,7 @@ pub(crate) const MAGIC: &str = "duckpanel-native 1\n";
 const SIGNALS: [i32; 7] = [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS];
 static OWNED: AtomicBool = AtomicBool::new(false);
 // 0, or the pthread_self of the thread that is handling a crash.
-static GATE: AtomicUsize = AtomicUsize::new(0);
+pub(super) static GATE: AtomicUsize = AtomicUsize::new(0);
 static FD: AtomicI32 = AtomicI32::new(-1);
 static PANIC_THREAD: AtomicUsize = AtomicUsize::new(0);
 static PANIC_TIME: AtomicU64 = AtomicU64::new(0);
@@ -169,6 +169,41 @@ impl Drop for Owner {
     }
 }
 
+/// The return addresses of the frame-pointer chain (on arm64 the lr first if
+/// it differs from the first walked one), at most 100, masked. Only words
+/// inside the stack bounds are read, through `read`. No allocation, no lock.
+pub(super) fn walk(
+    r: &Registers,
+    read: unsafe fn(u64) -> Option<[u64; 2]>,
+    mut push: impl FnMut(u64),
+) {
+    let mut lr = r.lr & MASK;
+    let mut fp = r.fp;
+    for _ in 0..100 {
+        if fp % 8 != 0 || fp < r.low || fp > r.high.saturating_sub(16) {
+            break;
+        }
+        // SAFETY: fp is aligned and its two words lie inside the thread's
+        // stack (on Linux the read goes through a pipe and cannot fault).
+        let Some([next, ret]) = (unsafe { read(fp) }) else {
+            break;
+        };
+        // arm64: a leaf's return address is only in lr.
+        if lr != 0 && lr != ret & MASK {
+            push(lr)
+        }
+        lr = 0;
+        push(ret & MASK);
+        if next <= fp {
+            break;
+        }
+        fp = next;
+    }
+    if lr != 0 {
+        push(lr)
+    }
+}
+
 struct Record<'a> {
     bytes: &'a mut [u8],
     len: usize,
@@ -177,7 +212,7 @@ struct Record<'a> {
     frames: usize,
 }
 // Pointer-authentication bits on arm64 macOS.
-const MASK: u64 = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+pub(super) const MASK: u64 = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
     (1 << 47) - 1
 } else {
     u64::MAX
@@ -242,31 +277,7 @@ impl Record<'_> {
         self.len = 0;
         let written = self.used();
         let version = generation();
-        let mut lr = r.lr & MASK;
-        let mut fp = r.fp;
-        for _ in 0..100 {
-            if fp % 8 != 0 || fp < r.low || fp > r.high.saturating_sub(16) {
-                break;
-            }
-            // SAFETY: fp is aligned and its two words lie inside the thread's
-            // stack (on Linux the read goes through a pipe and cannot fault).
-            let Some([next, ret]) = (unsafe { platform::pair(fp) }) else {
-                break;
-            };
-            // arm64: a leaf's return address is only in lr.
-            if lr != 0 && lr != ret & MASK {
-                self.frame(lr)
-            }
-            lr = 0;
-            self.frame(ret & MASK);
-            if next <= fp {
-                break;
-            }
-            fp = next;
-        }
-        if lr != 0 {
-            self.frame(lr)
-        }
+        walk(r, platform::pair, |a| self.frame(a));
         // The table changed while we read it: slots may not match. No frames.
         if !self.modules(written) || version != generation() {
             self.len = 0

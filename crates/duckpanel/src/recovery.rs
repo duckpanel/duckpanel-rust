@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    native::{self, ModuleInfo},
+    native::{self, ModuleInfo, NativeStack},
     stack,
 };
 use std::{fs, io::Read, os::unix::fs::OpenOptionsExt};
@@ -62,6 +62,9 @@ impl Shared {
                 let _ = fs::remove_file(store.sidecar("hang"));
             }
         }
+        if erase {
+            s.hang = None;
+        }
     }
     fn start_native(&self, s: &mut State) -> Result<(), &'static str> {
         if !s.opted_out && self.options.native_crashes == Some(true) {
@@ -97,13 +100,13 @@ impl Shared {
         if let Some(store) = &self.store {
             let path = store.sidecar("native");
             let crash = (!s.opted_out)
-                .then(|| read_record(&path))
+                .then(|| read_file(&path, 32769))
                 .flatten()
                 .and_then(|bytes| parse(&bytes));
             let crashed = crash.is_some();
             if let Some((time, p)) = crash {
                 drop(s);
-                let report = self.signal_report(time, p);
+                let report = self.native_report(time, p, "signal", true);
                 s = self.state.lock().unwrap();
                 if let Some(event) = report.filter(|_| !s.opted_out) {
                     self.enqueue_error(&mut s, event);
@@ -112,10 +115,25 @@ impl Shared {
                     }
                 }
             }
-            // One death, one report: a crash wins over a saved hang.
-            if crashed || s.opted_out {
-                let _ = fs::remove_file(store.sidecar("hang"));
+            // One death, one report: a crash wins over a saved hang. A hang
+            // seen under a debugger may be a break: never sent.
+            let hang_path = store.sidecar("hang");
+            let hang = (!crashed && !s.opted_out && !native::debugger_attached())
+                .then(|| read_file(&hang_path, 1 << 20))
+                .flatten()
+                .and_then(|bytes| parse_hang(&bytes));
+            if let Some((time, p)) = hang {
+                drop(s);
+                let report = self.native_report(time, p, "hang", true);
+                s = self.state.lock().unwrap();
+                if let Some(event) = report.filter(|_| !s.opted_out) {
+                    self.enqueue_error(&mut s, event);
+                    if s.snapshot_deadline.is_none() {
+                        self.save(&mut s);
+                    }
+                }
             }
+            let _ = fs::remove_file(hang_path);
             let _ = fs::remove_file(path);
         }
         let result = self.start_native(&mut s);
@@ -124,7 +142,15 @@ impl Shared {
             (self.options.logger)(msg)
         }
     }
-    fn signal_report(&self, time: i64, mut p: Properties) -> Option<Event> {
+    /// Native frames through the unhandled path: before_send, the rate
+    /// limiter, the size limits and the `$modules` caps. No attachments.
+    pub(in crate::client) fn native_report(
+        &self,
+        time: i64,
+        mut p: Properties,
+        mechanism: &str,
+        fatal: bool,
+    ) -> Option<Event> {
         let o = &self.options;
         p.insert(
             "$environment".into(),
@@ -147,9 +173,9 @@ impl Shared {
         let key = normalize(&mut p)?;
         let repeats = self.journal.lock().ok()?.limiter.admit(key, now())?;
         p.insert("$repeats".into(), json!(repeats));
-        p.insert("$fatal".into(), json!(true));
+        p.insert("$fatal".into(), json!(fatal));
         p.insert("$handled".into(), json!(false));
-        p.insert("$mechanism".into(), json!("signal"));
+        p.insert("$mechanism".into(), json!(mechanism));
         let s = self.state.lock().ok()?;
         let mut props = self.auto.clone();
         props.insert("$session_id".into(), json!(s.session.id));
@@ -173,6 +199,82 @@ impl Shared {
             log_id: None,
         })
     }
+}
+
+impl Shared {
+    pub(in crate::client) fn hang_errors_on(&self) -> bool {
+        let o = &self.options;
+        !o.hang_error.is_zero()
+            && o.performance.hangs
+            && o.capture_errors
+            && native::sampler_ready(|m| (o.logger)(m))
+            && !native::debugger_attached()
+    }
+    /// Holds the hang's report and saves it as the fatal report the next
+    /// launch sends if this run dies during the hang.
+    pub(in crate::client) fn hang_stack(&self, stack: NativeStack) {
+        if !self.hang_errors_on() {
+            return;
+        }
+        native::start();
+        let (frames, modules) = stack::build(stack.addresses());
+        let mut s = self.state.lock().unwrap();
+        if s.opted_out {
+            return;
+        }
+        let message = format!(
+            "Main thread blocked for at least {} ms",
+            self.options.hang_error.as_millis()
+        );
+        let Value::Object(mut p) = json!({
+            "$error_type":"Hang","$error_message":message,"$mechanism":"hang","$handled":false,
+            "$fatal":true,"$frames":frames,"$modules":modules,"$trail":s.trail,
+            "$session_id":s.session.id,"$repeats":0
+        }) else {
+            return;
+        };
+        if let Some(name) = &self.perf.lock().unwrap_or_else(|e| e.into_inner()).screen {
+            p.insert("$screen_name".into(), json!(name));
+        }
+        let time = now();
+        if let Some(store) = &self.store {
+            let temp = store.sidecar("hang-temp");
+            let body = json!({"v":1,"time":time,"props":p}).to_string();
+            if fs::write(&temp, body)
+                .and_then(|_| fs::rename(&temp, store.sidecar("hang")))
+                .is_err()
+            {
+                let _ = fs::remove_file(temp);
+            }
+        }
+        s.hang = Some((time, p));
+    }
+    /// Takes the held hang, if any, and deletes its saved file.
+    pub(in crate::client) fn take_hang(&self) -> Option<(i64, Properties)> {
+        let held = self.state.lock().unwrap().hang.take();
+        if let Some(store) = held.as_ref().and(self.store.as_ref()) {
+            let _ = fs::remove_file(store.sidecar("hang"));
+        }
+        held
+    }
+}
+// A saved hang: `{"v":1,"time":<ms>,"props":{...}}` with the fields a Hang
+// report needs; anything else is discarded.
+fn parse_hang(bytes: &[u8]) -> Option<(i64, Properties)> {
+    let mut v: Value = serde_json::from_slice(bytes).ok()?;
+    if v["v"] != json!(1) {
+        return None;
+    }
+    let time = v["time"].as_i64()?;
+    let Value::Object(p) = v.get_mut("props")?.take() else {
+        return None;
+    };
+    let valid = p.get("$error_type")? == "Hang"
+        && p.get("$error_message")?.is_string()
+        && p.get("$frames")?.is_array()
+        && p.get("$modules")?.is_array()
+        && p.get("$trail")?.is_array();
+    valid.then_some((time, p))
 }
 
 fn compact(p: &mut Properties) {
@@ -207,7 +309,7 @@ fn compact(p: &mut Properties) {
     }
     p.insert("$modules".into(), Value::Array(modules));
 }
-fn read_record(path: &std::path::Path) -> Option<Vec<u8>> {
+fn read_file(path: &std::path::Path, limit: u64) -> Option<Vec<u8>> {
     // Never follow a link or wait on a FIFO planted at the path.
     let file = fs::OpenOptions::new()
         .read(true)
@@ -218,7 +320,7 @@ fn read_record(path: &std::path::Path) -> Option<Vec<u8>> {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(32769).read_to_end(&mut bytes).ok()?;
+    file.take(limit).read_to_end(&mut bytes).ok()?;
     Some(bytes)
 }
 fn num(s: &str) -> Option<u64> {

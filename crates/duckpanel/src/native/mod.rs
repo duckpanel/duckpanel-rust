@@ -292,3 +292,86 @@ struct Registers {
     // macOS: the fault address is in the guard area below the stack.
     overflow: bool,
 }
+
+/// A thread to sample later from another thread, taken on that thread.
+#[doc(hidden)]
+pub struct ThreadHandle(platform::Thread);
+impl ThreadHandle {
+    pub fn current() -> Self {
+        Self(platform::Thread::current())
+    }
+}
+/// Return addresses of a sampled thread, most recent first.
+#[doc(hidden)]
+pub struct NativeStack(Vec<u64>);
+impl NativeStack {
+    pub(crate) fn addresses(&self) -> &[u64] {
+        &self.0
+    }
+    #[cfg(test)]
+    pub(crate) fn for_test(addresses: Vec<u64>) -> Self {
+        Self(addresses)
+    }
+}
+
+/// The thread's stack, or None: while a crash is handled, for the calling
+/// thread, under a debugger, or where the platform cannot sample.
+#[doc(hidden)]
+pub fn sample(thread: &ThreadHandle) -> Option<NativeStack> {
+    if signal::GATE.load(SeqCst) != 0
+        || test_on(CRASHING)
+        || thread.0.is_current()
+        || debugger_attached()
+    {
+        return None;
+    }
+    let mut buf = [0u64; 100];
+    let len = platform::sample(&thread.0, &mut buf)?;
+    Some(NativeStack(buf.get(..len)?.to_vec()))
+}
+/// Whether this process can sample another thread. Linux reports a reason
+/// the first time it cannot.
+pub(crate) fn sampler_ready(warn: impl FnOnce(&str)) -> bool {
+    platform::sampler_ready(warn)
+}
+pub(crate) fn debugger_attached() -> bool {
+    test_on(DEBUGGER) || platform::traced()
+}
+
+// Test-only switches, per thread so parallel tests do not see them.
+#[cfg(test)]
+pub(crate) const FAIL_STATE: u8 = 1;
+#[cfg(test)]
+pub(crate) const BAD_FRAME: u8 = 2;
+#[cfg(test)]
+pub(crate) const CRASHING: u8 = 4;
+#[cfg(test)]
+pub(crate) const DEBUGGER: u8 = 8;
+#[cfg(test)]
+thread_local! {
+    static SWITCHES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn test_switch(switch: u8, on: bool) {
+    SWITCHES.with(|s| {
+        s.set(if on {
+            s.get() | switch
+        } else {
+            s.get() & !switch
+        })
+    })
+}
+#[cfg(test)]
+fn test_on(switch: u8) -> bool {
+    SWITCHES.with(|s| s.get() & switch != 0)
+}
+#[cfg(not(test))]
+fn test_on(_: u8) -> bool {
+    false
+}
+#[cfg(not(test))]
+const CRASHING: u8 = 0;
+#[cfg(not(test))]
+const DEBUGGER: u8 = 0;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use apple::suspend_count;

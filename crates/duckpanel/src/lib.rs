@@ -121,3 +121,27 @@ pub use native::fault_between_writes;
 #[cfg(duckpanel_native)]
 #[doc(hidden)]
 pub use native::trigger_crash;
+#[cfg(duckpanel_native)]
+#[doc(hidden)]
+pub use native::{NativeStack, ThreadHandle, sample};
+
+// Where no native sampler exists the watchdog calls compile and do nothing.
+#[cfg(not(duckpanel_native))]
+mod no_native {
+    #[doc(hidden)]
+    pub struct ThreadHandle(());
+    impl ThreadHandle {
+        pub fn current() -> Self {
+            Self(())
+        }
+    }
+    #[doc(hidden)]
+    pub struct NativeStack(());
+    #[doc(hidden)]
+    pub fn sample(_: &ThreadHandle) -> Option<NativeStack> {
+        None
+    }
+}
+#[cfg(not(duckpanel_native))]
+#[doc(hidden)]
+pub use no_native::{NativeStack, ThreadHandle, sample};

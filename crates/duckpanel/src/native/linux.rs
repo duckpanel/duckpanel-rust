@@ -124,7 +124,13 @@ pub(super) fn prepare() {
     });
 }
 pub(super) unsafe fn pair(fp: u64) -> Option<[u64; 2]> {
-    let &[read, write] = PIPE.get()?;
+    // SAFETY: as for `pair_via`.
+    unsafe { pair_via(PIPE.get()?, fp) }
+}
+// Two words at fp, copied through a pipe so that a bad address fails the
+// write instead of faulting. A partial write can leave bytes in the pipe:
+// a reader that reuses the pipe drains it first.
+unsafe fn pair_via(&[read, write]: &[i32; 2], fp: u64) -> Option<[u64; 2]> {
     let mut words = [0u64; 2];
     // SAFETY: kernel checks the source address, destination is two initialized words.
     unsafe {
@@ -153,4 +159,157 @@ pub(super) unsafe fn registers(uc: *mut c_void, _fault: u64) -> Registers {
         high: low.saturating_add(1 << 20),
         overflow: false,
     }
+}
+
+// Hang stacks: the watchdog signals the target thread with a private
+// real-time signal; its handler walks its own context into SAMPLE.
+pub(super) struct Thread {
+    tid: libc::pid_t,
+}
+impl Thread {
+    pub(super) fn current() -> Self {
+        // SAFETY: no preconditions.
+        Thread {
+            tid: unsafe { libc::gettid() },
+        }
+    }
+    pub(super) fn is_current(&self) -> bool {
+        // SAFETY: no preconditions.
+        self.tid == unsafe { libc::gettid() }
+    }
+}
+
+const IDLE: u8 = 0;
+const REQUESTED: u8 = 1;
+const WALKING: u8 = 2;
+const DONE: u8 = 3;
+static STAGE: AtomicU8 = AtomicU8::new(IDLE);
+static SAMPLE: [AtomicU64; 100] = [const { AtomicU64::new(0) }; 100];
+static SAMPLE_LEN: AtomicUsize = AtomicUsize::new(0);
+static SAMPLE_PIPE: OnceLock<[i32; 2]> = OnceLock::new();
+static READY: OnceLock<bool> = OnceLock::new();
+
+fn hang_signal() -> i32 {
+    libc::SIGRTMIN() + 3
+}
+unsafe fn sample_pair(fp: u64) -> Option<[u64; 2]> {
+    // SAFETY: as for `pair_via`.
+    unsafe { pair_via(SAMPLE_PIPE.get()?, fp) }
+}
+
+/// Installs the sampling handler once, only if the signal is unclaimed.
+pub(super) fn sampler_ready(warn: impl FnOnce(&str)) -> bool {
+    let mut message = None;
+    let ready = *READY.get_or_init(|| {
+        let mut fds = [-1; 2];
+        // SAFETY: pipe2 fills both descriptors on success; the action is
+        // fully initialised before sigaction reads it.
+        unsafe {
+            if libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) != 0 {
+                message = Some("duckpanel: cannot sample the main thread; hang errors off");
+                return false;
+            }
+            let _ = SAMPLE_PIPE.set(fds);
+            let mut current: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(hang_signal(), std::ptr::null(), &mut current) != 0
+                || current.sa_sigaction != libc::SIG_DFL
+            {
+                message = Some("duckpanel: the hang sampling signal is in use; hang errors off");
+                return false;
+            }
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_RESTART;
+            action.sa_sigaction = on_sample as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(hang_signal(), &action, std::ptr::null_mut()) == 0
+        }
+    });
+    if let Some(m) = message {
+        warn(m)
+    }
+    ready
+}
+
+extern "C" fn on_sample(_: i32, _: *mut libc::siginfo_t, uc: *mut c_void) {
+    if STAGE
+        .compare_exchange(REQUESTED, WALKING, SeqCst, SeqCst)
+        .is_err()
+        || uc.is_null()
+    {
+        return;
+    }
+    // SAFETY: errno is this thread's; the kernel supplies a live ucontext_t;
+    // the pipe descriptors are ours for the process lifetime.
+    unsafe {
+        let errno = *libc::__errno_location();
+        if let Some(&[read, _]) = SAMPLE_PIPE.get() {
+            let mut junk = [0u8; 64];
+            while libc::read(read, junk.as_mut_ptr().cast(), junk.len()) > 0 {}
+        }
+        let r = registers(uc, 0);
+        let mut len = 0;
+        let mut push = |a: u64| {
+            if let Some(slot) = SAMPLE.get(len) {
+                slot.store(a, SeqCst);
+                len += 1;
+            }
+        };
+        push(r.pc & signal::MASK);
+        signal::walk(&r, sample_pair, push);
+        SAMPLE_LEN.store(len, SeqCst);
+        *libc::__errno_location() = errno;
+    }
+    STAGE.store(DONE, SeqCst);
+}
+
+pub(super) fn sample(t: &Thread, buf: &mut [u64; 100]) -> Option<usize> {
+    static ONE: Mutex<()> = Mutex::new(());
+    if READY.get() != Some(&true) {
+        return None;
+    }
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // A handler that finished after an earlier sample gave up.
+    let _ = STAGE.compare_exchange(DONE, IDLE, SeqCst, SeqCst);
+    if STAGE
+        .compare_exchange(IDLE, REQUESTED, SeqCst, SeqCst)
+        .is_err()
+    {
+        return None;
+    }
+    // SAFETY: tgkill only sends a signal; an exited thread gives ESRCH.
+    let sent = unsafe {
+        libc::syscall(
+            libc::SYS_tgkill,
+            libc::getpid() as libc::c_long,
+            t.tid as libc::c_long,
+            hang_signal() as libc::c_long,
+        )
+    } == 0;
+    if sent {
+        for _ in 0..100 {
+            if STAGE.load(SeqCst) == DONE {
+                let len = SAMPLE_LEN.load(SeqCst).min(100);
+                for (dst, src) in buf.iter_mut().zip(&SAMPLE).take(len) {
+                    *dst = src.load(SeqCst);
+                }
+                STAGE.store(IDLE, SeqCst);
+                return Some(len);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    // Not delivered in 100 ms: withdraw the request. A handler already
+    // walking finishes into DONE, which the next sample clears.
+    let _ = STAGE.compare_exchange(REQUESTED, IDLE, SeqCst, SeqCst);
+    None
+}
+
+// A non-zero TracerPid in /proc/self/status.
+pub(super) fn traced() -> bool {
+    std::fs::read_to_string("/proc/self/status").is_ok_and(|status| {
+        status.lines().any(|line| {
+            line.strip_prefix("TracerPid:")
+                .is_some_and(|pid| pid.trim() != "0")
+        })
+    })
 }

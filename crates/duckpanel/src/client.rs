@@ -77,6 +77,11 @@ pub struct Options {
     pub ttl: Option<Value>,
     pub performance: PerformanceOptions,
     pub hang_threshold: Duration,
+    /// A hang this long or longer is also sent as a `Hang` error with the main
+    /// thread's stack, where a plugin watches the main thread (macOS, Linux).
+    /// `Duration::ZERO` turns hang errors off; a value below `hang_threshold`
+    /// is raised to it.
+    pub hang_error: Duration,
     pub performance_sample_rate: f64,
     /// Monotonic milliseconds for tests.
     #[doc(hidden)]
@@ -110,6 +115,7 @@ impl Default for Options {
             ttl: None,
             performance: PerformanceOptions::default(),
             hang_threshold: Duration::from_millis(500),
+            hang_error: Duration::from_secs(2),
             performance_sample_rate: 1.0,
             monotonic_clock: None,
             attach_screenshot: false,
@@ -216,6 +222,9 @@ enum Snapshot {
 struct State {
     #[cfg(duckpanel_native)]
     native: Option<crate::native::Owner>,
+    // The current hang's error report and time, saved as `<store>.hang`.
+    #[cfg(duckpanel_native)]
+    hang: Option<(i64, Properties)>,
     waiting: Option<attachments::Waiting>,
     last_shot: Option<f64>,
     watch_frames: bool,
@@ -367,6 +376,13 @@ impl Client {
             options.hang_threshold = Duration::from_millis(250);
             (options.logger)("duckpanel: hang_threshold below minimum; using 250 ms");
         }
+        if !options.hang_error.is_zero() && options.hang_error < options.hang_threshold {
+            options.hang_error = options.hang_threshold;
+            (options.logger)(&format!(
+                "duckpanel: hang_error below hang_threshold; using {} ms",
+                options.hang_threshold.as_millis()
+            ));
+        }
         let rate = options.performance_sample_rate;
         if !(0.0..=1.0).contains(&rate) {
             let value = if rate.is_finite() {
@@ -448,6 +464,8 @@ impl Client {
                 timers: Vec::new(),
                 #[cfg(duckpanel_native)]
                 native: None,
+                #[cfg(duckpanel_native)]
+                hang: None,
                 session: Session::new(now()),
                 trail_epoch: 0,
                 trail: Default::default(),
@@ -569,15 +587,55 @@ impl Client {
         {
             return;
         }
-        let mut perf = self.shared().perf.lock().unwrap_or_else(|e| e.into_inner());
-        let now = self.monotonic_ms();
-        if perf.last_hang.is_some_and(|t| now - t < 10_000.) {
+        #[cfg(duckpanel_native)]
+        let held = self.shared().take_hang();
+        // A debugger break is not a hang.
+        #[cfg(duckpanel_native)]
+        if crate::native::debugger_attached() {
             return;
         }
-        perf.last_hang = Some(now);
+        let mut perf = self.shared().perf.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.monotonic_ms();
+        let spaced = !perf.last_hang.is_some_and(|t| now - t < 10_000.);
         let screen = perf.screen.clone();
+        if spaced {
+            perf.last_hang = Some(now);
+        }
         drop(perf);
-        self.record_duration("$hang", ms, screen.map(|name| ("$screen_name", name)));
+        if spaced {
+            self.record_duration("$hang", ms, screen.map(|name| ("$screen_name", name)));
+        }
+        #[cfg(duckpanel_native)]
+        if let Some((time, p)) =
+            held.filter(|_| ms.round() >= self.shared().options.hang_error.as_millis() as f64)
+        {
+            let shared = self.shared();
+            if let Some(event) = shared.native_report(time, p, "hang", false) {
+                self.update(shared.state.lock().unwrap(), Snapshot::Coalesce, |s| {
+                    if !s.opted_out {
+                        shared.enqueue_error(s, event);
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+    /// Whether a watchdog should sample the main thread when it hangs.
+    #[doc(hidden)]
+    pub fn hang_errors_on(&self) -> bool {
+        #[cfg(duckpanel_native)]
+        return self.shared().hang_errors_on();
+        #[cfg(not(duckpanel_native))]
+        false
+    }
+    /// The main thread's stack, once per hang that passes `hang_error`; it is
+    /// sent when the hang ends, or on the next launch if the app dies first.
+    #[doc(hidden)]
+    pub fn hang_stack(&self, stack: crate::NativeStack) {
+        #[cfg(duckpanel_native)]
+        self.shared().hang_stack(stack);
+        #[cfg(not(duckpanel_native))]
+        let _ = stack;
     }
     fn record_duration(&self, event: &str, ms: f64, extra: Option<(&str, String)>) {
         self.active(Snapshot::Coalesce, |state| {

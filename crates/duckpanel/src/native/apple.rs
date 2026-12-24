@@ -158,3 +158,165 @@ pub(super) fn stack_overflow(fault: u64, low: u64, sp: u64) -> bool {
     let near_sp = fault >= sp.saturating_sub(65536) && fault <= sp.saturating_add(16384);
     guard && near_sp
 }
+
+// Mach thread calls libc does not declare.
+unsafe extern "C" {
+    fn thread_suspend(thread: libc::mach_port_t) -> libc::kern_return_t;
+    fn thread_resume(thread: libc::mach_port_t) -> libc::kern_return_t;
+    fn thread_get_state(
+        thread: libc::mach_port_t,
+        flavor: i32,
+        state: *mut u32,
+        count: *mut u32,
+    ) -> libc::kern_return_t;
+    fn mach_port_deallocate(
+        task: libc::mach_port_t,
+        name: libc::mach_port_t,
+    ) -> libc::kern_return_t;
+}
+// ARM_THREAD_STATE64: x0..x28, fp, lr, sp, pc, cpsr, pad (68 words).
+// x86_THREAD_STATE64: rax..r15, rip, rflags, cs, fs, gs (42 words).
+#[cfg(target_arch = "aarch64")]
+const FLAVOR: (i32, u32) = (6, 68);
+#[cfg(target_arch = "x86_64")]
+const FLAVOR: (i32, u32) = (4, 42);
+
+pub(super) struct Thread {
+    // A send right of our own (mach_thread_self), released on drop, so the
+    // name cannot be reused for another thread while we hold it.
+    port: libc::mach_port_t,
+    pthread: usize,
+    low: u64,
+    high: u64,
+}
+impl Thread {
+    pub(super) fn current() -> Self {
+        // SAFETY: no preconditions; the stack bounds are this thread's own.
+        unsafe {
+            let t = libc::pthread_self();
+            let high = libc::pthread_get_stackaddr_np(t) as u64;
+            Thread {
+                port: libc::mach_thread_self(),
+                pthread: t as usize,
+                low: high.saturating_sub(libc::pthread_get_stacksize_np(t) as u64),
+                high,
+            }
+        }
+    }
+    pub(super) fn is_current(&self) -> bool {
+        // SAFETY: no preconditions.
+        unsafe { libc::pthread_self() as usize == self.pthread }
+    }
+}
+impl Drop for Thread {
+    fn drop(&mut self) {
+        // SAFETY: we own one user reference to the port.
+        unsafe {
+            mach_port_deallocate(libc::mach_task_self(), self.port);
+        }
+    }
+}
+
+// Resumes the thread when dropped, so every return path resumes it.
+struct Suspended(libc::mach_port_t);
+impl Drop for Suspended {
+    fn drop(&mut self) {
+        // SAFETY: the port names a thread we suspended once.
+        unsafe {
+            thread_resume(self.0);
+        }
+    }
+}
+
+// The target may hold the malloc lock or any other lock while suspended:
+// between suspend and resume nothing allocates, locks or can panic.
+pub(super) fn sample(t: &Thread, buf: &mut [u64; 100]) -> Option<usize> {
+    #[cfg(test)]
+    let (fail, bad) = (super::test_on(FAIL_STATE), super::test_on(BAD_FRAME));
+    #[cfg(not(test))]
+    let (fail, bad) = (false, false);
+    let mut state = [0u64; 34];
+    let mut count = FLAVOR.1;
+    // SAFETY: the port is a thread send right we hold; state has room for
+    // `count` 32-bit words.
+    unsafe {
+        if thread_suspend(t.port) != 0 {
+            return None;
+        }
+        let _resume = Suspended(t.port);
+        if fail || thread_get_state(t.port, FLAVOR.0, state.as_mut_ptr().cast(), &mut count) != 0 {
+            return None;
+        }
+        #[cfg(target_arch = "aarch64")]
+        let (pc, lr, fp) = (state[32], state[30], state[29]);
+        #[cfg(target_arch = "x86_64")]
+        let (pc, lr, fp) = (state[16], 0, state[6]);
+        let r = Registers {
+            pc,
+            lr,
+            // Aligned but outside every stack: the walk must stop at once.
+            fp: if bad { 8 } else { fp },
+            low: t.low,
+            high: t.high,
+            overflow: false,
+        };
+        let mut len = 0;
+        let mut push = |a: u64| {
+            if let Some(slot) = buf.get_mut(len) {
+                *slot = a;
+                len += 1;
+            }
+        };
+        push(r.pc & signal::MASK);
+        signal::walk(&r, pair, push);
+        Some(len)
+    }
+}
+pub(super) fn sampler_ready(_: impl FnOnce(&str)) -> bool {
+    true
+}
+
+// P_TRACED in kinfo_proc.kp_proc.p_flag (offset 32), via sysctl KERN_PROC_PID.
+pub(super) fn traced() -> bool {
+    let mut info = [0u64; 128];
+    let mut size = size_of_val(&info);
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, 0];
+    // SAFETY: getpid has no preconditions; sysctl writes at most `size` bytes.
+    unsafe {
+        mib[3] = libc::getpid();
+        if libc::sysctl(
+            mib.as_mut_ptr(),
+            4,
+            info.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        ) != 0
+            || size < 36
+        {
+            return false;
+        }
+    }
+    let flag = (info[4] & 0xffff_ffff) as u32;
+    flag & 0x800 != 0
+}
+
+#[cfg(test)]
+pub(crate) fn suspend_count(t: &super::ThreadHandle) -> i32 {
+    // SAFETY: thread_basic_info is plain integers.
+    let mut info: libc::thread_basic_info = unsafe { std::mem::zeroed() };
+    let mut count = (size_of::<libc::thread_basic_info>() / 4) as u32;
+    // SAFETY: info has room for `count` words.
+    unsafe {
+        assert_eq!(
+            libc::thread_info(
+                t.0.port,
+                libc::THREAD_BASIC_INFO as u32,
+                (&mut info as *mut libc::thread_basic_info).cast(),
+                &mut count,
+            ),
+            0
+        );
+    }
+    info.suspend_count
+}

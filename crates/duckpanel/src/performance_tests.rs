@@ -853,3 +853,153 @@ fn network_name_panic_is_not_a_crash() {
     assert!(std::panic::catch_unwind(|| panic!("application")).is_err());
     assert_eq!(saved()[0].props["$error_message"], "application");
 }
+
+#[test]
+fn hang_error_option() {
+    let p = Probe::default();
+    let mut opts = p.options();
+    opts.hang_error = Duration::from_millis(100);
+    let c = Client::new("k", opts).unwrap();
+    assert_eq!(
+        *p.warnings.lock().unwrap(),
+        ["duckpanel: hang_error below hang_threshold; using 500 ms"]
+    );
+    p.warnings(1);
+    assert_eq!(c.shared().options.hang_error, Duration::from_millis(500));
+    assert_eq!(Options::default().hang_error, Duration::from_secs(2));
+    let mut opts = p.options();
+    opts.capture_errors = true;
+    opts.hang_error = Duration::ZERO;
+    assert!(!Client::new("k", opts).unwrap().hang_errors_on());
+    p.warnings(0);
+}
+
+#[cfg(duckpanel_native)]
+mod hang_errors {
+    use super::*;
+    use crate::native::{self, NativeStack};
+
+    fn stack() -> NativeStack {
+        NativeStack::for_test(vec![stack as *const () as u64; 3])
+    }
+    fn file(c: &Client) -> PathBuf {
+        c.shared().store.as_ref().unwrap().sidecar("hang")
+    }
+    fn client(p: &Probe, change: impl FnOnce(&mut Options)) -> Client {
+        let mut opts = p.options();
+        opts.capture_errors = true;
+        opts.attach_logs = true;
+        change(&mut opts);
+        let c = Client::new("k", opts).unwrap();
+        c.hold_worker(true);
+        c
+    }
+    fn errors(c: &Client) -> Vec<Event> {
+        pending(c)
+            .into_iter()
+            .filter(|e| e.event == "$error")
+            .collect()
+    }
+    fn hangs(c: &Client) -> usize {
+        pending(c).iter().filter(|e| e.event == "$hang").count()
+    }
+
+    #[test]
+    fn long_hang_sends_an_error() {
+        let p = Probe::default();
+        let c = client(&p, |_| {});
+        c.screen("Feed");
+        assert!(c.hang_errors_on());
+        c.hang_stack(stack());
+        let saved: Value = serde_json::from_slice(&std::fs::read(file(&c)).unwrap()).unwrap();
+        assert_eq!(saved["v"], 1);
+        assert_eq!(saved["props"]["$fatal"], true);
+        assert_eq!(
+            saved["props"]["$error_message"],
+            "Main thread blocked for at least 2000 ms"
+        );
+        c.record_hang(2500.);
+        assert!(!file(&c).exists());
+        assert_eq!(hangs(&c), 1);
+        let errors = errors(&c);
+        assert_eq!(errors.len(), 1);
+        let e = &errors[0].props;
+        assert_eq!(e["$error_type"], "Hang");
+        assert_eq!(
+            e["$error_message"],
+            "Main thread blocked for at least 2000 ms"
+        );
+        assert_eq!(e["$mechanism"], "hang");
+        assert_eq!(
+            (&e["$handled"], &e["$fatal"]),
+            (&json!(false), &json!(false))
+        );
+        assert_eq!(e["$screen_name"], "Feed");
+        assert_eq!(e["$frames"].as_array().unwrap().len(), 3);
+        assert_eq!(e["$frames"][0]["kind"], "native");
+        assert_eq!(e["$modules"].as_array().unwrap().len(), 1);
+        assert!(!e.contains_key("$attachments"));
+        p.advance(10000.);
+        c.hang_stack(stack());
+        c.record_hang(1999.);
+        assert!(!file(&c).exists());
+        assert_eq!(hangs(&c), 2);
+        assert_eq!(self::errors(&c).len(), 1);
+        p.warnings(0);
+    }
+
+    #[test]
+    fn hang_errors_need_hangs_and_capture_errors() {
+        let p = Probe::default();
+        for change in [
+            (|o: &mut Options| o.performance.hangs = false) as fn(&mut Options),
+            |o| o.capture_errors = false,
+            |o| o.hang_error = Duration::ZERO,
+        ] {
+            let c = client(&p, change);
+            assert!(!c.hang_errors_on());
+            c.hang_stack(stack());
+            assert!(!file(&c).exists());
+            c.record_hang(2500.);
+            assert!(errors(&c).is_empty());
+        }
+    }
+
+    #[test]
+    fn debugger_stops_hang_errors() {
+        let p = Probe::default();
+        let c = client(&p, |_| {});
+        c.hang_stack(stack());
+        assert!(file(&c).exists());
+        native::test_switch(native::DEBUGGER, true);
+        assert!(!c.hang_errors_on());
+        c.record_hang(2500.);
+        assert!(!file(&c).exists());
+        assert!(
+            pending(&c)
+                .iter()
+                .all(|e| e.event != "$hang" && e.event != "$error")
+        );
+        c.hang_stack(stack());
+        assert!(!file(&c).exists());
+        native::test_switch(native::DEBUGGER, false);
+        c.record_hang(2500.);
+        assert_eq!(hangs(&c), 1);
+        assert!(errors(&c).is_empty());
+    }
+
+    #[test]
+    fn opt_out_and_reset_delete_the_saved_hang() {
+        let p = Probe::default();
+        let c = client(&p, |_| {});
+        c.hang_stack(stack());
+        c.opt_out();
+        assert!(!file(&c).exists());
+        c.opt_in();
+        c.hang_stack(stack());
+        c.reset();
+        assert!(!file(&c).exists());
+        c.record_hang(2500.);
+        assert!(errors(&c).is_empty());
+    }
+}

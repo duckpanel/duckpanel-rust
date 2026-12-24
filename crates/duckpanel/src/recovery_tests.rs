@@ -233,3 +233,95 @@ fn opted_out_deletes_both_files_unread() {
     assert!(!path.exists() && !path.with_extension("hang").exists());
     assert_eq!(errors_queued(&client), 0);
 }
+
+// A client that saves a hang and is then dropped without recording it, as
+// when the process is killed during the hang.
+fn saved_hang() -> (Server, PathBuf) {
+    let mut server = Server::new();
+    server.options.endpoint = "http://127.0.0.1:0".into();
+    server.options.capture_errors = true;
+    let client = server.client();
+    client.screen("Play");
+    client.hang_stack(native::NativeStack::for_test(vec![
+        saved_hang as *const ()
+            as u64;
+        2
+    ]));
+    drop(client);
+    let path = store_path(&server).with_extension("hang");
+    assert!(path.exists());
+    (server, path)
+}
+fn hang_errors(c: &Client) -> Vec<Properties> {
+    let s = c.shared().state.lock().unwrap();
+    s.queue
+        .pending
+        .iter()
+        .filter(|e| e.event == "$error")
+        .map(|e| e.props.clone())
+        .collect()
+}
+
+#[test]
+fn a_saved_hang_is_sent_once_as_fatal() {
+    let (server, path) = saved_hang();
+    let client = server.client();
+    assert!(!path.exists());
+    let errors = hang_errors(&client);
+    assert_eq!(errors.len(), 1);
+    let p = &errors[0];
+    assert_eq!(p["$error_type"], "Hang");
+    assert_eq!(p["$mechanism"], "hang");
+    assert_eq!(
+        (&p["$handled"], &p["$fatal"]),
+        (&json!(false), &json!(true))
+    );
+    assert_eq!(p["$screen_name"], "Play");
+    assert_eq!(p["$frames"].as_array().unwrap().len(), 2);
+    assert_eq!(p["$modules"].as_array().unwrap().len(), 1);
+    assert!(p.get("$attachments").is_none());
+    // The closing flush moves it to a stored batch; a later launch adds none.
+    drop(client);
+    assert!(hang_errors(&server.client()).is_empty());
+}
+
+#[test]
+fn a_crash_wins_over_a_saved_hang() {
+    let (server, path) = saved_hang();
+    fs::write(store_path(&server), record("1", 0, CONTEXT)).unwrap();
+    let client = server.client();
+    assert!(!path.exists());
+    let errors = hang_errors(&client);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["$error_type"], "SIGSEGV");
+}
+
+#[test]
+fn bad_saved_hangs_are_deleted_unsent() {
+    let (server, path) = saved_hang();
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["v"] = json!(2);
+    let mut missing = saved.clone();
+    missing["v"] = json!(1);
+    missing["props"].as_object_mut().unwrap().remove("$frames");
+    for bytes in [
+        saved.to_string().into_bytes(),
+        missing.to_string().into_bytes(),
+        b"garbage".to_vec(),
+    ] {
+        fs::write(&path, bytes).unwrap();
+        let client = server.client();
+        assert!(!path.exists());
+        assert!(hang_errors(&client).is_empty());
+    }
+}
+
+#[test]
+fn a_saved_hang_under_a_debugger_is_deleted_unsent() {
+    let (server, path) = saved_hang();
+    native::test_switch(native::DEBUGGER, true);
+    let client = server.client();
+    native::test_switch(native::DEBUGGER, false);
+    assert!(!path.exists());
+    assert!(hang_errors(&client).is_empty());
+}
