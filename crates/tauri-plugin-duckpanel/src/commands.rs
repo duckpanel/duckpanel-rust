@@ -76,7 +76,13 @@ pub fn has_opted_out(client: State<'_, Client>) -> bool {
 #[tauri::command]
 pub fn capture_error(client: State<'_, Client>, request: tauri::ipc::Request<'_>) {
     let a = args(&request);
-    client.capture_error_with(
+    let capture = if a["unhandled"] == true {
+        Client::capture_unhandled_with
+    } else {
+        Client::capture_error_with
+    };
+    capture(
+        &client,
         a["name"]
             .as_str()
             .filter(|s| !s.is_empty())

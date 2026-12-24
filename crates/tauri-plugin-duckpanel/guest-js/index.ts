@@ -61,7 +61,8 @@ export function captureError(report: ErrorReport): Promise<void> {
 async function forward(reason: unknown, fallback?: string): Promise<void> {
   try {
     const error = reason instanceof Error ? reason : undefined;
-    await captureError({
+    await invoke("plugin:duckpanel|capture_error", {
+      unhandled: true,
       name: error?.name || "Error",
       message: error?.message ?? fallback ?? String(reason),
       stack: error?.stack,

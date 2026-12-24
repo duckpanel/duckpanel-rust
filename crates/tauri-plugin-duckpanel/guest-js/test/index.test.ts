@@ -53,6 +53,15 @@ test("forwards command arguments and returns the IPC answers", async () => {
   ]);
 });
 
+test("manual reports omit the unhandled flag", async () => {
+  const calls: unknown[] = [];
+  mockIPC((command, args) => { calls.push([command, args]); });
+  await sdk.captureError({ name: "Error", message: "caught" });
+  expect(calls).toStrictEqual([
+    ["plugin:duckpanel|capture_error", { name: "Error", message: "caught" }],
+  ]);
+});
+
 test("forwards each window failure once even after repeated installation", () => {
   const calls: unknown[] = [];
   mockIPC((command, args) => { calls.push([command, args]); });
@@ -66,9 +75,9 @@ test("forwards each window failure once even after repeated installation", () =>
   }
   const command = "plugin:duckpanel|capture_error";
   expect(calls).toEqual([
-    [command, { name: error.name, message: error.message, stack: error.stack, context: {} }],
-    [command, { name: reason.name, message: reason.message, stack: reason.stack, context: {} }],
-    [command, { name: "Error", message: "offline", context: {} }],
+    [command, { unhandled: true, name: error.name, message: error.message, stack: error.stack, context: {} }],
+    [command, { unhandled: true, name: reason.name, message: reason.message, stack: reason.stack, context: {} }],
+    [command, { unhandled: true, name: "Error", message: "offline", context: {} }],
   ]);
 });
 

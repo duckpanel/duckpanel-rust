@@ -15,7 +15,11 @@ fn explicit_options_win() {
 fn check_commands(explicit: bool) {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let storage = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    use std::io::Write;
+    let mut writer = duckpanel::LogWriter::new();
     let options = duckpanel::Options {
+        attach_logs: true,
+        log_writer: Some(writer.clone()),
         endpoint: format!("http://{}/", server.server_addr()),
         storage_directory: explicit.then(|| storage.path().join("custom")),
         app_version: explicit.then(|| "7.8.9".into()),
@@ -87,6 +91,7 @@ fn check_commands(explicit: bool) {
     invoke("increment", json!({"name":"hits","by":2.5}));
     invoke("reset", json!({}));
     assert_ne!(app.state::<duckpanel::Client>().distinct_id(), "u");
+    writer.write_all(b"web view ready\n").unwrap();
     for stack in [
         include_str!("fixtures/webkit.txt"),
         "Error: bad\n    at save (app.js:4:7)",
@@ -100,6 +105,12 @@ fn check_commands(explicit: bool) {
         "capture_error",
         json!({"name":"","stack":"garbage","context":42}),
     );
+    for unhandled in [json!(false), json!("true"), json!(true)] {
+        invoke(
+            "capture_error",
+            json!({"message":"bad","unhandled":unhandled}),
+        );
+    }
     let receiver = std::thread::spawn(move || {
         let mut request = server
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -115,7 +126,16 @@ fn check_commands(explicit: bool) {
     assert_eq!(batch["sdk"]["name"], "tauri");
 
     let events = batch["events"].as_array().unwrap();
-    assert_eq!(events.len(), 8);
+    assert_eq!(events.len(), 11);
+    for event in &events[5..10] {
+        assert_eq!(event["props"]["$handled"], true);
+        assert!(event["props"].get("$attachments").is_none());
+    }
+    let props = &events[10]["props"];
+    assert_eq!(props["$handled"], false);
+    assert_eq!(props["$fatal"], false);
+    assert_eq!(props["$mechanism"], "exception");
+    assert_eq!(props["$attachments"][0]["kind"], "log");
     for (event, site) in events[5..7].iter().zip(["load", "save"]) {
         assert_eq!(event["event"], "$error");
         let p = &event["props"];
