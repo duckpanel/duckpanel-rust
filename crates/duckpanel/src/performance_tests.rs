@@ -308,7 +308,9 @@ fn summary_window() {
     c.register(Properties::from_iter([("plan".into(), json!(1))]));
     p.advance(90000.);
     assert!(c.summary_deadline().is_none());
+    c.watch_frames();
     c.record_frame(4.);
+    wait_for_summary(&c);
     assert!(c.summary_deadline().is_some());
     c.screen("home");
     c.record_frame(17.5);
@@ -459,4 +461,97 @@ fn summary_rearms_for_remaining_time() {
     c.run_due();
     let latest = Instant::now() + remaining;
     assert!((earliest..=latest).contains(&c.summary_deadline().unwrap()));
+}
+
+#[test]
+fn frames_without_client_locks() {
+    let c = Probe::default().client();
+    std::thread::scope(|scope| {
+        let (done, wait) = std::sync::mpsc::channel();
+        let state = c.shared().state.lock().unwrap();
+        let perf = c.shared().perf.lock().unwrap();
+        let journal = c.shared().journal.lock().unwrap();
+        let client = &c;
+        scope.spawn(move || {
+            for _ in 0..100_000 {
+                client.record_frame(16.);
+            }
+            let _ = done.send(());
+        });
+        let result = wait.recv_timeout(Duration::from_secs(2));
+        drop((journal, perf, state));
+        result.unwrap();
+    });
+}
+
+#[test]
+fn empty_screen_uses_no_scene_slot() {
+    let p = Probe::default();
+    let c = p.client();
+    c.screen("empty");
+    for i in 0..10 {
+        c.screen(&i.to_string());
+        c.record_frame(4.);
+    }
+    p.advance(60000.);
+    c.run_due();
+    let events = pending(&c);
+    assert_eq!(events.len(), 10);
+    for (i, event) in events.iter().enumerate() {
+        assert_eq!(event.props["$scene"], i.to_string());
+    }
+}
+
+#[test]
+fn call_and_later_frame_share_window() {
+    let p = Probe::default();
+    let c = p.client();
+    c.record_call("api", "get", 5., Some(200));
+    p.advance(30000.);
+    c.record_frame(16.);
+    p.advance(30000.);
+    c.run_due();
+    let events = pending(&c);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].event, "$frame_stats");
+    assert_eq!(events[1].event, "$network_stats");
+}
+
+fn wait_for_summary(c: &Client) -> Instant {
+    let limit = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(deadline) = c.summary_deadline() {
+            return deadline;
+        }
+        assert!(Instant::now() < limit);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn worker_schedules_frame_window() {
+    let c = Probe::default().client();
+    c.watch_frames();
+    let earliest = Instant::now() + Duration::from_secs(60);
+    c.record_frame(4.);
+    let deadline = wait_for_summary(&c);
+    assert!((earliest..=Instant::now() + Duration::from_secs(60)).contains(&deadline));
+}
+
+#[test]
+fn frames_drain_before_screen_change() {
+    let p = Probe::default();
+    let c = p.client();
+    c.record_frame(4.);
+    c.screen("A");
+    c.record_frame(5.);
+    p.advance(60000.);
+    c.run_due();
+    let events = pending(&c);
+    assert_eq!(events.len(), 2);
+    for (i, scene) in ["unknown", "A"].iter().enumerate() {
+        assert_eq!(events[i].event, "$frame_stats");
+        assert_eq!(events[i].props["$scene"], *scene);
+        assert_eq!(events[i].props["$buckets"][i], 1);
+    }
 }

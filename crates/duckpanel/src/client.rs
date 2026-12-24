@@ -3,7 +3,7 @@ use crate::{
     wire::Event,
 };
 use serde_json::{Map, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[doc(hidden)]
 #[derive(Clone, Copy)]
@@ -178,6 +178,7 @@ enum Snapshot {
 }
 
 struct State {
+    watch_frames: bool,
     summary_deadline: Option<Instant>,
     timers: Vec<(String, f64)>,
     session: Session,
@@ -201,7 +202,7 @@ impl State {
 
 #[derive(Default)]
 struct Perf {
-    window: Option<summaries::Window>,
+    window: summaries::Window,
     screen: Option<String>,
 }
 
@@ -210,7 +211,15 @@ struct Journal {
     limiter: errors::Limiter,
     identity: Option<String>,
 }
+fn summary_deadline(start: u64, now: f64) -> Instant {
+    let remaining = (60000. - (now - f64::from_bits(start))).clamp(0., 60000.);
+    Instant::now() + Duration::try_from_secs_f64(remaining / 1000.).unwrap_or_default()
+}
+
+const NO_WINDOW: u64 = u64::MAX;
 struct Shared {
+    window_start: AtomicU64,
+    frame_counts: [AtomicU32; 16],
     opted_out: AtomicBool,
     sampled: bool,
     clock: MonotonicClock,
@@ -308,8 +317,11 @@ impl Client {
                 identity: (!opted_out).then(|| queue.distinct_id.clone()),
             }),
             auto: auto::properties(options.app_version.as_deref()),
+            window_start: AtomicU64::new(NO_WINDOW),
+            frame_counts: Default::default(),
             perf: Mutex::default(),
             state: Mutex::new(State {
+                watch_frames: false,
                 summary_deadline: None,
                 timers: Vec::new(),
                 session: Session::new(now()),
@@ -372,8 +384,23 @@ impl Client {
     #[doc(hidden)]
     pub fn record_frame(&self, ms: f64) {
         if self.measures(PerformanceKind::Frames) {
-            self.record(ms, |w, scene| w.frame(scene, ms));
+            let shared = self.shared();
+            if !shared.valid_duration(ms) {
+                return;
+            }
+            shared.frame_counts[summaries::frame_bucket(ms)].fetch_add(1, Ordering::Relaxed);
+            shared.open_window();
         }
+    }
+    #[doc(hidden)]
+    pub fn watch_frames(&self) {
+        let shared = self.shared();
+        shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .watch_frames = true;
+        shared.changed.notify_all();
     }
     #[doc(hidden)]
     pub fn record_call(&self, endpoint: &str, method: &str, ms: f64, status: Option<u16>) {
@@ -393,39 +420,21 @@ impl Client {
             (self.shared().options.logger)("duckpanel: endpoint or method too long; call dropped");
             return;
         }
-        self.record(ms, |w, _| w.call((endpoint.into(), method), ms, status));
-    }
-    fn record(&self, ms: f64, add: impl FnOnce(&mut summaries::Window, &str)) {
         let shared = self.shared();
-        if !ms.is_finite() || ms < 0. {
-            (shared.options.logger)("duckpanel: invalid duration; measurement dropped");
+        if !shared.valid_duration(ms) {
             return;
         }
-        let now = (shared.clock)();
         let mut perf = shared.perf.lock().unwrap_or_else(|e| e.into_inner());
         if shared.opted_out.load(Ordering::Relaxed) {
             return;
         }
-        let Perf { window, screen } = &mut *perf;
-        let opening = window.is_none();
-        add(
-            window.get_or_insert_with(|| summaries::Window::new(now)),
-            screen.as_deref().unwrap_or("unknown"),
-        );
+        let opening = shared.open_window();
+        perf.window.call((endpoint.into(), method), ms, status);
         drop(perf);
         if opening {
-            let deadline = Instant::now() + Duration::from_secs(60);
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if shared
-                .perf
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .window
-                .is_some()
-            {
-                state.summary_deadline.get_or_insert(deadline);
-                shared.changed.notify_all();
-            }
+            shared.arm_summary(&mut state);
+            shared.changed.notify_all();
         }
     }
     #[cfg(test)]
@@ -478,19 +487,24 @@ impl Client {
             self.shared().state.lock().unwrap(),
             Snapshot::Immediate,
             |s| {
+                let shared = self.shared();
+                if out || s.opted_out {
+                    let mut perf = shared.perf.lock().unwrap_or_else(|e| e.into_inner());
+                    shared.opted_out.store(true, Ordering::Relaxed);
+                    shared.window_start.store(NO_WINDOW, Ordering::Relaxed);
+                    for count in &shared.frame_counts {
+                        count.store(0, Ordering::Relaxed);
+                    }
+                    perf.window = Default::default();
+                    s.summary_deadline = None;
+                }
                 s.opted_out = out;
-                self.shared().opted_out.store(out, Ordering::Relaxed);
+                shared.opted_out.store(out, Ordering::Release);
                 s.queue.consent_out = Some(out);
                 s.trail.clear();
                 s.trail_epoch = s.trail_epoch.wrapping_add(1);
                 if out {
                     s.timers.clear();
-                    self.shared()
-                        .perf
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .window = None;
-                    s.summary_deadline = None;
                     s.queue.clear_work();
                     s.deadline = None;
                 }
@@ -528,7 +542,10 @@ impl Client {
             name
         };
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        shared.perf.lock().unwrap_or_else(|e| e.into_inner()).screen = Some(name.to_owned());
+        let mut perf = shared.perf.lock().unwrap_or_else(|e| e.into_inner());
+        shared.drain_frames(&mut perf);
+        perf.screen = Some(name.to_owned());
+        drop(perf);
         if !state.opted_out {
             state.push_crumb(serde_json::json!({"t":now(),"kind":"screen","message":name}));
         }
@@ -787,19 +804,55 @@ impl Shared {
         per_call.map(|_| ())
     }
 
+    fn valid_duration(&self, ms: f64) -> bool {
+        if ms.is_finite() && ms >= 0. {
+            return true;
+        }
+        (self.options.logger)("duckpanel: invalid duration; measurement dropped");
+        false
+    }
+    fn open_window(&self) -> bool {
+        self.window_start.load(Ordering::Acquire) == NO_WINDOW
+            && self
+                .window_start
+                .compare_exchange(
+                    NO_WINDOW,
+                    (self.clock)().to_bits(),
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+    }
+    fn drain_frames(&self, perf: &mut Perf) {
+        let counts = self
+            .frame_counts
+            .each_ref()
+            .map(|c| u64::from(c.swap(0, Ordering::Relaxed)));
+        perf.window
+            .frames(perf.screen.as_deref().unwrap_or("unknown"), counts);
+    }
+    fn arm_summary(&self, state: &mut State) {
+        let start = self.window_start.load(Ordering::Acquire);
+        if state.summary_deadline.is_none() && start != NO_WINDOW {
+            state.summary_deadline = Some(summary_deadline(start, (self.clock)()));
+        }
+    }
     fn end_window(&self, state: &mut State, now: Option<f64>) -> Option<Vec<&'static str>> {
         let mut perf = self.perf.lock().unwrap_or_else(|e| e.into_inner());
         state.summary_deadline = None;
-        let window = perf.window.as_ref()?;
+        let start = self.window_start.load(Ordering::Acquire);
+        if start == NO_WINDOW {
+            return None;
+        }
         if let Some(now) = now {
-            let remaining = window.remaining(now);
-            if remaining > 0. {
-                state.summary_deadline =
-                    Some(Instant::now() + Duration::from_secs_f64(remaining.min(60000.) / 1000.));
+            if now - f64::from_bits(start) < 60000. {
+                state.summary_deadline = Some(summary_deadline(start, now));
                 return None;
             }
         }
-        let window = perf.window.take()?;
+        self.window_start.store(NO_WINDOW, Ordering::Release);
+        self.drain_frames(&mut perf);
+        let window = std::mem::take(&mut perf.window);
         drop(perf);
         Some(
             window
@@ -905,6 +958,7 @@ impl Shared {
     fn run(&self, transport: Transport) {
         let mut state = self.state.lock().unwrap();
         while !state.stopped {
+            self.arm_summary(&mut state);
             let now = Instant::now();
             if state.summary_deadline.is_some_and(|t| t <= now) {
                 drop(state);
@@ -944,11 +998,17 @@ impl Shared {
                 }
                 continue;
             }
+            let poll_frames = state.watch_frames
+                && !state.opted_out
+                && self.sampled
+                && self.options.performance.frames
+                && state.summary_deadline.is_none();
             let next = state
                 .queue
                 .outbox
                 .iter()
                 .map(|b| b.due)
+                .chain(poll_frames.then(|| now + Duration::from_secs(1)))
                 .chain(state.summary_deadline)
                 .chain(state.deadline)
                 .chain(state.snapshot_deadline)

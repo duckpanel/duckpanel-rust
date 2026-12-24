@@ -11,36 +11,33 @@ fn bucket(bounds: &[u16; 15], ms: f64) -> usize {
     bounds.partition_point(|&bound| f64::from(bound) < rounded)
 }
 
+pub(super) fn frame_bucket(ms: f64) -> usize {
+    bucket(&FRAME, ms)
+}
+
 #[derive(Default)]
 pub(super) struct Window {
-    start: f64,
     frames: Vec<(String, [u64; 16])>,
     calls: Vec<((String, String), [u64; 16], u64)>,
 }
 impl Window {
-    pub(super) fn remaining(&self, now: f64) -> f64 {
-        60000. - (now - self.start)
-    }
-    pub(super) fn new(start: f64) -> Self {
-        Self {
-            start,
-            ..Self::default()
+    pub(super) fn frames(&mut self, scene: &str, values: [u64; 16]) {
+        if values == [0; 16] {
+            return;
         }
-    }
-    pub(super) fn frame(&mut self, scene: &str, ms: f64) {
         let scene = if self.frames.len() >= 10 && !self.frames.iter().any(|(name, _)| name == scene)
         {
             "other"
         } else {
             scene
         };
-        let i = bucket(&FRAME, ms);
+
         if let Some((_, counts)) = self.frames.iter_mut().find(|(name, _)| name == scene) {
-            counts[i] = counts[i].saturating_add(1);
+            for (count, value) in counts.iter_mut().zip(values) {
+                *count = count.saturating_add(value);
+            }
         } else {
-            let mut counts = [0; 16];
-            counts[i] = 1;
-            self.frames.push((scene.into(), counts));
+            self.frames.push((scene.into(), values));
         }
     }
     pub(super) fn call(&mut self, mut key: (String, String), ms: f64, status: Option<u16>) {
