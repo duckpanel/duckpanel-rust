@@ -1,0 +1,196 @@
+use bevy_app::{App, Update};
+use bevy_duckpanel::{Duckpanel, DuckpanelPlugin};
+use bevy_ecs::prelude::*;
+use bevy_window::{AppLifecycle, WindowFocused};
+use duckpanel::Options;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Resource, Default)]
+struct Work(i64);
+
+fn exercise(options: Options, run: impl FnOnce(&mut App, &AtomicI64, &Path)) {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../../target/measuring-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let clock = Arc::new(AtomicI64::new(0));
+    let now = clock.clone();
+    let mut app = App::new();
+    let work_clock = clock.clone();
+    app.add_plugins(DuckpanelPlugin {
+        key: "test".into(),
+        options: Options {
+            endpoint: "http://127.0.0.1:0".into(),
+            storage_directory: Some(dir.clone()),
+            monotonic_clock: Some(Arc::new(move || now.load(Relaxed) as f64)),
+            flush_interval: Duration::from_secs(600),
+            ..options
+        },
+    })
+    .init_resource::<Work>()
+    .add_systems(Update, move |work: Res<Work>| {
+        work_clock.fetch_add(work.0, Relaxed);
+    });
+    run(&mut app, &clock, &dir);
+    drop(app);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// Port zero leaves the frozen batches in the local outbox.
+fn events(dir: &Path, name: &str) -> Vec<Value> {
+    let path = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|f| f.path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let mut result = vec![];
+    for batch in saved["outbox"].as_array().unwrap() {
+        let bytes: Vec<u8> = serde_json::from_value(batch["body"].clone()).unwrap();
+        let body: Value =
+            serde_json::from_reader(flate2::read::GzDecoder::new(&bytes[..])).unwrap();
+        for event in body["events"].as_array().unwrap() {
+            if event["event"] == name {
+                result.push(event["props"].clone());
+            }
+        }
+    }
+    result
+}
+
+fn finish(app: &App, clock: &AtomicI64) {
+    clock.fetch_add(60_000, Relaxed);
+    let dp = app.world().resource::<Duckpanel>();
+    dp.run_due();
+    dp.start_flush();
+}
+fn buckets(normal: u64, slow: u64) -> Value {
+    json!([0, 0, 0, normal, 0, 0, 0, 0, 0, 0, 0, 0, slow, 0, 0, 0])
+}
+fn update(app: &mut App, ms: i64) {
+    app.world_mut().resource_mut::<Work>().0 = ms;
+    app.update();
+}
+
+#[test]
+fn steady_frames() {
+    exercise(Options::default(), |app, clock, dir| {
+        app.world().resource::<Duckpanel>().screen("Game");
+        for _ in 0..6 {
+            update(app, 16);
+        }
+        finish(app, clock);
+        let stats = events(dir, "$frame_stats");
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0]["$scene"], "Game");
+        assert_eq!(stats[0]["$buckets"], buckets(5, 0));
+    });
+}
+#[test]
+fn idle_gap_is_only_a_frame() {
+    exercise(Options::default(), |app, clock, dir| {
+        update(app, 0);
+        clock.fetch_add(700, Relaxed);
+        update(app, 0);
+        finish(app, clock);
+        assert_eq!(events(dir, "$frame_stats")[0]["$buckets"], buckets(0, 1));
+        assert!(events(dir, "$hang").is_empty());
+    });
+}
+#[test]
+fn work_is_a_hang_and_a_frame() {
+    exercise(Options::default(), |app, clock, dir| {
+        update(app, 16);
+        update(app, 700);
+        update(app, 0);
+        finish(app, clock);
+        let hangs = events(dir, "$hang");
+        assert_eq!(hangs.len(), 1);
+        assert_eq!(hangs[0]["$duration_ms"], 700);
+        assert_eq!(events(dir, "$frame_stats")[0]["$buckets"], buckets(1, 1));
+    });
+}
+fn pause(off: impl Message, on: impl Message) {
+    exercise(Options::default(), |app, clock, dir| {
+        update(app, 16);
+        update(app, 16);
+        app.world_mut().write_message(off);
+        let start = Instant::now();
+        update(app, 700);
+        assert!(start.elapsed() < Duration::from_millis(50));
+        assert_eq!(events(dir, "$frame_stats")[0]["$buckets"], buckets(1, 0));
+        update(app, 700);
+        app.world_mut().write_message(on);
+        update(app, 700);
+        update(app, 0);
+        finish(app, clock);
+        let stats = events(dir, "$frame_stats");
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[1]["$buckets"], buckets(0, 1));
+        assert!(events(dir, "$hang").is_empty());
+    });
+}
+#[test]
+fn focus() {
+    let focus = |focused| WindowFocused {
+        window: Entity::PLACEHOLDER,
+        focused,
+    };
+    pause(focus(false), focus(true));
+}
+#[test]
+fn suspend() {
+    pause(AppLifecycle::Suspended, AppLifecycle::WillResume);
+    pause(AppLifecycle::WillSuspend, AppLifecycle::Running);
+}
+#[test]
+fn first_and_backwards_frames_are_skipped() {
+    exercise(Options::default(), |app, clock, dir| {
+        clock.store(100, Relaxed);
+        update(app, 700);
+        clock.store(50, Relaxed);
+        update(app, 700);
+        update(app, -1);
+        finish(app, clock);
+        assert!(events(dir, "$frame_stats").is_empty());
+        assert!(events(dir, "$hang").is_empty());
+    });
+}
+#[test]
+fn switches() {
+    for mode in ["opted out", "all off", "frames off"] {
+        let mut options = Options::default();
+        if mode != "opted out" {
+            options.performance.frames = false;
+        }
+        if mode == "all off" {
+            options.performance.hangs = false;
+            options.performance.app_start = false;
+            options.performance.screen_load = false;
+        }
+        exercise(options, |app, clock, dir| {
+            if mode == "opted out" {
+                app.world().resource::<Duckpanel>().opt_out();
+            }
+            update(app, 16);
+            update(app, 700);
+            finish(app, clock);
+            assert!(events(dir, "$frame_stats").is_empty());
+            assert_eq!(
+                events(dir, "$hang").len(),
+                usize::from(mode == "frames off")
+            );
+        });
+    }
+}
