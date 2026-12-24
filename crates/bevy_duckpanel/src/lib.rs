@@ -1,8 +1,61 @@
 use bevy_app::{App, AppExit, First, Last, Plugin};
+use bevy_ecs::error::{BevyError, ErrorContext, ErrorHandler, FallbackErrorHandler, Severity};
 use bevy_ecs::prelude::*;
 use bevy_window::{AppLifecycle, WindowFocused};
 use duckpanel::{Client, Options, PerformanceKind};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+pub use duckpanel::{Rect, Regions};
+use duckpanel::{ScreenshotRequest, encode_screenshot};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, Mutex, OnceLock},
+};
+
+/// Prevent screenshots while any entity carries this component.
+#[derive(Component)]
+pub struct DuckpanelNoCapture;
+
+#[derive(Default)]
+struct Pending {
+    wanted: AtomicBool,
+    request: Mutex<Option<ScreenshotRequest>>,
+}
+
+static PREVIOUS: OnceLock<ErrorHandler> = OnceLock::new();
+
+fn install_handler(world: &mut World) {
+    let previous = world.fallback_error_handler();
+    PREVIOUS.get_or_init(|| previous);
+    world.insert_resource(FallbackErrorHandler(report));
+}
+
+fn report(mut error: BevyError, context: ErrorContext) {
+    if let Some(payload) = error.take_payload() {
+        error = error.with_payload(payload);
+    } else if matches!(error.severity(), Severity::Error | Severity::Warning) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(client) = duckpanel::current(|_| {}) {
+                client.capture_unhandled_with(
+                    "BevyError",
+                    &error.to_string(),
+                    vec![],
+                    [("bevy".into(), context.to_string().into())]
+                        .into_iter()
+                        .collect(),
+                );
+            }
+        }));
+    }
+    PREVIOUS
+        .get()
+        .copied()
+        .unwrap_or(bevy_ecs::error::match_severity)(error, context);
+}
+
+fn check_capture(dp: Res<Duckpanel>, markers: Query<(), With<DuckpanelNoCapture>>) {
+    dp.set_no_capture(!markers.is_empty());
+}
 
 pub struct DuckpanelPlugin {
     pub key: String,
@@ -12,6 +65,7 @@ pub struct DuckpanelPlugin {
 #[derive(Resource)]
 pub struct Duckpanel {
     client: Client,
+    pending: Arc<Pending>,
     screen_changed: AtomicBool,
 }
 
@@ -26,6 +80,47 @@ impl HttpCall {
 }
 
 impl Duckpanel {
+    /// Whether the game has a screenshot request to service.
+    pub fn screenshot_wanted(&self) -> bool {
+        self.pending.wanted.load(Relaxed)
+    }
+
+    /// Hand off a tightly packed RGBA frame for masking and encoding off the game thread.
+    pub fn supply_screenshot(&self, rgba: Vec<u8>, width: u32, height: u32, regions: Regions) {
+        if !self.screenshot_wanted() {
+            return;
+        }
+        let request = {
+            let mut slot = self
+                .pending
+                .request
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.pending.wanted.store(false, Relaxed);
+            slot.take()
+        };
+        let Some(request) = request else { return };
+        // If thread creation fails, dropping the closure declines the request.
+        struct Reply(Option<ScreenshotRequest>);
+        impl Drop for Reply {
+            fn drop(&mut self) {
+                if let Some(request) = self.0.take() {
+                    request.complete(None)
+                }
+            }
+        }
+        let mut reply = Reply(Some(request));
+        let _ = std::thread::Builder::new().spawn(move || {
+            if let Some(request) = reply.0.take() {
+                let mask = request.mask();
+                let shot = catch_unwind(|| encode_screenshot(&rgba, width, height, &regions, mask))
+                    .ok()
+                    .flatten();
+                request.complete(shot);
+            }
+        });
+    }
+
     /// Bevy has no HTTP client of its own. Start timing before calling any client,
     /// then pass the status to [`HttpCall::end`]. By default, only the URL's host,
     /// non-default port and path are recorded, with IDs replaced by `*`.
@@ -83,9 +178,23 @@ impl Plugin for DuckpanelPlugin {
             return;
         };
         client.watch_frames();
+        if self.options.capture_errors {
+            app.add_systems(bevy_app::PreStartup, install_handler);
+        }
+        let pending = Arc::new(Pending::default());
+        if self.options.attach_screenshot {
+            let slot = pending.clone();
+            client.set_screenshot_source(Some(Arc::new(move |request| {
+                let mut parked = slot.request.lock().unwrap_or_else(|e| e.into_inner());
+                *parked = Some(request);
+                slot.wanted.store(true, Relaxed);
+            })));
+            app.add_systems(Last, check_capture);
+        }
         app.init_resource::<Frame>()
             .insert_resource(Duckpanel {
                 client,
+                pending,
                 screen_changed: AtomicBool::new(false),
             })
             .add_message::<WindowFocused>()
@@ -210,12 +319,13 @@ mod tests {
         }
     }
 
-    fn measure(steps: usize) {
+    fn measure(steps: usize, attach_screenshot: bool) {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("../../target/frame-cost-{}", std::process::id()));
         let plugin = DuckpanelPlugin {
             key: "test".into(),
             options: Options {
+                attach_screenshot,
                 endpoint: "http://127.0.0.1:0".into(),
                 storage_directory: Some(dir.clone()),
                 monotonic_clock: Some(std::sync::Arc::new(|| 16.)),
@@ -267,11 +377,12 @@ mod tests {
     }
     #[test]
     fn allocation_free() {
-        measure(100_000);
+        measure(100_000, false);
+        measure(100_000, true);
     }
     #[test]
     #[ignore]
     fn frame_cost() {
-        measure(1_000_000);
+        measure(1_000_000, false);
     }
 }
