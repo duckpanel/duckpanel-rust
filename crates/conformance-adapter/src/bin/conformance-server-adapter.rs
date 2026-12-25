@@ -161,26 +161,16 @@ fn execute(c: &Value, adapter: &mut Adapter) -> Result<Value, &'static str> {
             .get(string("timer")?)
             .ok_or("unknown timer")?
             .end(props("props")?),
-        "group" => {
-            let Ok(properties) = c.get("props").map(decode).transpose() else {
-                warning("duckpanel: group properties must be an object");
-                return Ok(Value::Null);
-            };
-            request().group(
-                c["type"].as_str().unwrap_or_default(),
-                c["group_id"].as_str().unwrap_or_default(),
-                properties,
-            );
-        }
+        "group" => request().group(
+            string("type")?,
+            string("group_id")?,
+            c.get("props").map(decode).transpose()?,
+        ),
         "track" => request().track(
             string("event")?,
             props("props")?,
             TrackOptions {
-                groups: opts.get("groups").and_then(|v| {
-                    decode(v)
-                        .map_err(|_| warning("duckpanel: invalid groups option"))
-                        .ok()
-                }),
+                groups: opts.get("groups").map(decode).transpose()?,
                 time: opts.get("time").map(decode).transpose()?,
                 ttl: opts.get("ttl").cloned(),
             },
