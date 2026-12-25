@@ -32,3 +32,7 @@ screenshot = ["dep:bevy_render", "dep:bevy_image", "dep:bevy_camera", "dep:bevy_
 bevy = { version = "0.20", default-features = false, features = ["ui", "2d", "default_font", "jpeg"] }
 flate2 = "1"
 serde_json = "1"
+
+[[example]]
+name = "screenshot"
+required-features = ["screenshot"]
