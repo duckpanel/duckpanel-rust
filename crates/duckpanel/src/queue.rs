@@ -2,7 +2,7 @@ use crate::wire::{self, Event};
 use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     io::{self, Write},
     time::Instant,
 };
@@ -78,6 +78,8 @@ pub struct Queue {
     pub anon_id: String,
     #[serde(default)]
     pub registered: crate::Properties,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, String>,
     #[serde(default)]
     pub consent_out: Option<bool>,
     pub pending: VecDeque<Event>,
@@ -96,6 +98,11 @@ impl Default for Queue {
     }
 }
 impl Queue {
+    pub fn add_groups(&self, props: &mut crate::Properties) {
+        if !self.groups.is_empty() {
+            props.insert("$groups".into(), serde_json::json!(self.groups));
+        }
+    }
     pub fn empty() -> Self {
         Self {
             sample: 0.0,
@@ -103,6 +110,7 @@ impl Queue {
             distinct_id: String::new(),
             anon_id: String::new(),
             registered: Default::default(),
+            groups: Default::default(),
             consent_out: None,
             pending: VecDeque::new(),
             outbox: VecDeque::new(),

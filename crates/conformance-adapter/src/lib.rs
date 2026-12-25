@@ -122,6 +122,7 @@ pub fn run(mode: Mode) -> io::Result<()> {
         "release_on_events",
         "session_start",
         "screen_on_events",
+        "groups",
         "storage",
         "sync_storage",
         "instances",
@@ -335,6 +336,7 @@ fn execute(c: &Value, adapter: &mut Adapter) -> Result<Value, &'static str> {
             drop(adapter.client.take());
             return Ok(Value::Null);
         }
+        "group" => client!().group_value(string("type")?, &c["group_id"], c.get("props")),
         "track" => client!().track(string("event")?, props("props")?, opts.get("ttl").cloned()),
         "identify" => client!().identify(string("user_id")?),
         "set" => client!().set_user_properties(props("props")?),

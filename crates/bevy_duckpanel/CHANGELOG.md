@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `Duckpanel::group` (from the core client).
+
 - Added the optional `screenshot` feature to capture the primary window automatically. By default, the plugin blacks out `DuckpanelMask` entities and Bevy text inputs. It skips the picture if it cannot safely apply the masks.
 - Skip fully transparent frames and warn once when the window was not drawn.
 - Added `bevy` as a dev-dependency for the windowed example only.

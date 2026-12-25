@@ -1,5 +1,10 @@
 use crate::{
-    auto, queue::Queue, storage::Store, transport::Transport, ttl::Ttl, validation::validate_track,
+    auto,
+    queue::Queue,
+    storage::Store,
+    transport::Transport,
+    ttl::Ttl,
+    validation::{validate_event, validate_track},
     wire::Event,
 };
 use serde_json::{Map, Value};
@@ -890,6 +895,7 @@ impl Client {
                 s.queue.anon_id = Uuid::new_v4().to_string();
                 s.queue.distinct_id = s.queue.anon_id.clone();
                 s.queue.registered.clear();
+                s.queue.groups.clear();
                 s.session = Session::new(now());
                 s.trail.clear();
                 s.trail_epoch = s.trail_epoch.wrapping_add(1);
@@ -1026,9 +1032,74 @@ impl Client {
         })
     }
 
+    /// Remember an account for subsequent events across launches. Pass `None` as
+    /// the id to forget it. With an id and properties, also queue a `$group_set`.
+    /// Up to five types (1–40 lowercase ASCII letters, digits or underscores)
+    /// can be remembered. IDs must contain 1–255 Unicode characters.
+    pub fn group(&self, kind: &str, id: Option<&str>, props: Option<Properties>) {
+        self.group_value(kind, &Value::from(id), props.map(Value::Object).as_ref())
+    }
+
+    #[doc(hidden)]
+    pub fn group_value(&self, kind: &str, id: &Value, props: Option<&Value>) {
+        self.active(Snapshot::Immediate, |s| {
+            if !(1..=40).contains(&kind.len())
+                || !kind
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            {
+                return Err("duckpanel: invalid group type");
+            }
+            if let Some(p) = props {
+                validate_event(
+                    "$group_set",
+                    p.as_object()
+                        .ok_or("duckpanel: group properties must be an object")?,
+                )?;
+            }
+            if id.is_null() {
+                s.queue.groups.remove(kind);
+            } else {
+                let id = id
+                    .as_str()
+                    .filter(|v| !v.is_empty() && v.chars().nth(255).is_none())
+                    .ok_or("duckpanel: invalid group id")?;
+                if s.queue.groups.len() >= 5 && !s.queue.groups.contains_key(kind) {
+                    return Err("duckpanel: at most five group types");
+                }
+                let previous = s.queue.groups.insert(kind.into(), id.into());
+                if let Some(p) = props {
+                    let fields = Properties::from_iter([
+                        ("$group_type".into(), kind.into()),
+                        ("$group_id".into(), id.into()),
+                        ("$set".into(), p.clone()),
+                    ]);
+                    if let Err(w) = self.enqueue(s, "$group_set", fields, None) {
+                        if let Some(old) = previous {
+                            s.queue.groups.insert(kind.into(), old);
+                        } else {
+                            s.queue.groups.remove(kind);
+                        }
+                        return Err(w);
+                    }
+                    return Ok(());
+                }
+            }
+            #[cfg(duckpanel_native)]
+            self.shared().publish_native(s);
+            Ok(())
+        })
+    }
+
     pub fn track(&self, event: &str, mut props: Properties, ttl: Option<Value>) {
         crate::validation::drop_reserved(&mut props, self.shared().options.logger.as_ref());
-        self.active(Snapshot::Coalesce, |s| self.enqueue(s, event, props, ttl))
+        self.active(Snapshot::Coalesce, |s| {
+            if let Err(w) = crate::validation::check_reserved_event(event) {
+                s.queue.record_drop();
+                return Err(w);
+            }
+            self.enqueue(s, event, props, ttl)
+        })
     }
     fn enqueue(
         &self,
@@ -1050,8 +1121,9 @@ impl Client {
         session.touch(time);
         props.insert("$session_id".into(), session.id.clone().into());
         props.extend(caller.clone());
+        state.queue.add_groups(&mut props);
         session.add_mark(&mut props);
-        if let Err(w) = validate_track(event, &props) {
+        if let Err(w) = validate_event(event, &props) {
             state.queue.record_drop();
             return Err(w);
         }

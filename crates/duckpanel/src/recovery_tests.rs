@@ -242,6 +242,7 @@ fn saved_hang() -> (Server, PathBuf) {
     server.options.endpoint = "http://127.0.0.1:0".into();
     server.options.capture_errors = true;
     let client = server.client();
+    client.group("company", Some("acme"), None);
     client.screen("Play");
     client.hang_stack(
         native::NativeStack::for_test(vec![saved_hang as *const () as u64; 2]),
@@ -361,6 +362,7 @@ fn hang_then_panic_child() {
         },
     )
     .unwrap();
+    client.group("company", Some("acme"), None);
     client.screen("Play");
     client.track("old", Properties::new(), None);
     client.hang_stack(
@@ -407,6 +409,7 @@ fn new_run(server: &mut Server, file: &std::path::Path) -> Client {
     server.options.app_version = Some("2.0".into());
     server.options.environment = Some("env-new".into());
     let client = held_client(server);
+    client.group("company", Some("other"), None);
     client.screen("Menu");
     client.track("new", Properties::new(), None);
     fs::write(file, saved).unwrap();
@@ -422,7 +425,7 @@ fn messages(p: &Properties) -> Vec<&str> {
         .map(|c| c["message"].as_str().unwrap())
         .collect()
 }
-const OLD: &str = r#"{"$screen_name":"Play","$session_id":"s1","$app_version":"1.0","$release":"r-old","$environment":"env-old","$trail":[{"t":1,"kind":"custom","message":"old"}]}"#;
+const OLD: &str = r#"{"$groups":{"company":"acme"},"$screen_name":"Play","$session_id":"s1","$app_version":"1.0","$release":"r-old","$environment":"env-old","$trail":[{"t":1,"kind":"custom","message":"old"}]}"#;
 
 #[test]
 fn a_native_record_keeps_the_previous_runs_identity() {
@@ -438,6 +441,7 @@ fn a_native_record_keeps_the_previous_runs_identity() {
     assert_eq!(p["$app_version"], "1.0");
     assert_eq!(p["$session_id"], "s1");
     assert_eq!(p["$screen_name"], "Play");
+    assert_eq!(p["$groups"], json!({"company":"acme"}));
     assert_eq!(messages(p), ["old"]);
 }
 
@@ -456,6 +460,7 @@ fn a_native_record_without_context_leaves_identity_out() {
         "$app_version",
         "$session_id",
         "$screen_name",
+        "$groups",
     ] {
         assert!(!p.contains_key(key), "{key} filled from the new run");
     }
@@ -471,6 +476,7 @@ fn old_hang(server: &mut Server) -> (PathBuf, String) {
     server.options.app_version = Some("1.0".into());
     server.options.environment = Some("env-old".into());
     let client = server.client();
+    client.group("company", Some("acme"), None);
     client.screen("Play");
     client.track("old", Properties::new(), None);
     let session = client.shared().state.lock().unwrap().session.id.clone();
@@ -503,6 +509,7 @@ fn a_saved_hang_keeps_the_previous_runs_identity() {
     assert_eq!(p["$app_version"], "1.0");
     assert_eq!(p["$session_id"], json!(session));
     assert_eq!(p["$screen_name"], "Play");
+    assert_eq!(p["$groups"], json!({"company":"acme"}));
     let trail = messages(p);
     assert!(
         trail.contains(&"old") && !trail.contains(&"new"),
@@ -516,6 +523,7 @@ fn a_saved_hang_from_an_older_version_leaves_identity_out() {
     let (path, _) = old_hang(&mut server);
     let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let props = saved["props"].as_object_mut().unwrap();
+    props.remove("$groups");
     props.remove("$release");
     props.remove("$app_version");
     props.remove("$environment");
@@ -523,6 +531,7 @@ fn a_saved_hang_from_an_older_version_leaves_identity_out() {
     let client = new_run(&mut server, &path);
     let errors = hang_errors(&client);
     assert_eq!(errors.len(), 1);
+    assert!(!errors[0].contains_key("$groups"));
     assert!(!errors[0].contains_key("$release"));
     assert!(!errors[0].contains_key("$app_version"));
     assert!(!errors[0].contains_key("$environment"));
@@ -548,6 +557,7 @@ fn a_journalled_panic_keeps_the_previous_runs_identity() {
     server.options.app_version = Some("2.0".into());
     // The journal loads inside `Client::new`: no crumb can come first.
     let client = held_client(&server);
+    client.group("company", Some("other"), None);
     client.screen("Menu");
     client.track("new", Properties::new(), None);
     let errors = hang_errors(&client);
@@ -557,6 +567,7 @@ fn a_journalled_panic_keeps_the_previous_runs_identity() {
     assert_eq!(p["$release"], "r-old");
     assert_eq!(p["$app_version"], "1.0");
     assert_eq!(p["$screen_name"], "Play");
+    assert_eq!(p["$groups"], json!({"company":"acme"}));
     assert_ne!(
         p["$session_id"],
         json!(client.shared().state.lock().unwrap().session.id)

@@ -282,6 +282,7 @@ impl Client {
         let mut base = shared.auto.clone();
         base.insert("$session_id".into(), state.session.id.clone().into());
         base.extend(p);
+        state.queue.add_groups(&mut base);
         base.remove("$session_start");
         state.session.add_mark(&mut base);
         let mut p = base;
@@ -469,6 +470,7 @@ fn capture_panic(shared: &Shared, info: &std::panic::PanicHookInfo<'_>) -> Optio
             return None;
         }
         props = shared.auto.clone();
+        state.queue.add_groups(&mut props);
         props.insert("$session_id".into(), json!(state.session.id));
         trail = state.trail.clone();
         registered = state.queue.registered.clone();
@@ -521,6 +523,7 @@ fn capture_panic(shared: &Shared, info: &std::panic::PanicHookInfo<'_>) -> Optio
     p.insert("$repeats".into(), json!(repeats));
     p.insert("$handled".into(), false.into());
     p.insert("$fatal".into(), true.into());
+    p.remove("$groups");
     props.extend(p);
     props.remove("$session_start");
     trim(&mut props);

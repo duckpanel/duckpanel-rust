@@ -520,3 +520,81 @@ fn screen_survives_identity_and_consent_changes() {
     c.opt_in();
     assert_eq!(report(&c)["$screen_name"], "Orders");
 }
+
+#[test]
+fn groups_follow_identity_and_consent() {
+    let mut o = options();
+    o.capture_errors = true;
+    let c = Client::new("k", o.clone()).unwrap();
+    c.track("before", Properties::new(), None);
+    c.group("company", Some("acme"), Some(props(json!({"plan":"pro"}))));
+    c.group("team", Some("t1"), None);
+    c.track("both", Properties::new(), None);
+    let events = snapshot(&c).0;
+    assert_eq!(events.len(), 3);
+    assert!(!events[0].props.contains_key("$groups"));
+    assert_eq!(events[1].event, "$group_set");
+    let p = &events[1].props;
+    assert_eq!(p["$group_type"], "company");
+    assert_eq!(p["$group_id"], "acme");
+    assert_eq!(p["$set"], json!({"plan":"pro"}));
+    assert_eq!(p["$groups"], json!({"company":"acme"}));
+    assert_eq!(
+        events[2].props["$groups"],
+        json!({"company":"acme","team":"t1"})
+    );
+    c.group("team", None, None);
+    drop(c);
+    let c = Client::new("k", o).unwrap();
+    c.opt_out();
+    c.group("company", Some("other"), Some(Properties::new()));
+    c.opt_in();
+    c.capture_error(&std::io::Error::other("bad"), Properties::new());
+    c.reset();
+    c.track("after", Properties::new(), None);
+    let events = snapshot(&c).0;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].props["$groups"], json!({"company":"acme"}));
+    assert!(!events[1].props.contains_key("$groups"));
+}
+
+#[test]
+fn groups_validate_before_mutation() {
+    let mut o = options();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    o.logger = Arc::new(move |s| sink.lock().unwrap().push(s.to_owned()));
+    let c = Client::new("k", o).unwrap();
+    for kind in ["a", "b", "c", "d", "e"] {
+        c.group(kind, Some("1"), None);
+    }
+    let long = "界".repeat(255);
+    c.group("a", Some(&long), None);
+    for kind in ["Company", &"x".repeat(41), "sixth"] {
+        c.group(kind, Some("x"), Some(Properties::new()));
+    }
+    for id in [json!(""), json!("界".repeat(256)), json!(1)] {
+        c.group_value("a", &id, Some(&json!({})));
+    }
+    for p in [
+        json!([]),
+        json!({"x":"a".repeat(8193)}),
+        json!({"x":[[[[1]]]]}),
+        json!({"x":"a".repeat(8190)}),
+    ] {
+        c.group_value("a", &json!("x"), Some(&p));
+    }
+    assert_eq!(lines.lock().unwrap().len(), 10);
+    c.track(
+        "full",
+        (0..255).map(|i| (i.to_string(), json!(i))).collect(),
+        None,
+    );
+    c.track("ok", Properties::new(), None);
+    let events = snapshot(&c).0;
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].props["$groups"],
+        json!({"a":long,"b":"1","c":"1","d":"1","e":"1"})
+    );
+}

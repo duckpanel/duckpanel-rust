@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New `group(type, id, properties)`: events carry the app's current accounts as `$groups`, remembered across launches and forgotten on `reset`.
+
 - Ordinary events now carry the current screen as `$screen_name`.
 
 - The first event of each session now carries `$session_start: true`.

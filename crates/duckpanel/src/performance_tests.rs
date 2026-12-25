@@ -705,6 +705,7 @@ fn recorder_validation_and_rounding() {
 fn request_histogram() {
     let p = Probe::default();
     let c = p.client();
+    c.group("company", Some("acme"), None);
     let users = "https://api.example.com/users";
     c.record_request(&format!("{users}/1"), "get", 10., Some(200));
     c.record_request(&format!("{users}/2"), "GET", 11., Some(200));
@@ -716,6 +717,7 @@ fn request_histogram() {
     assert_eq!(events.len(), 2);
     for e in &events {
         assert_eq!(e.event, "$network_stats");
+        assert!(!e.props.contains_key("$groups"));
         assert_eq!(e.props["$failed"], 1);
         assert!(!e.props.contains_key("$session_id"));
         assert!(!e.props.contains_key("$session_start"));
@@ -1285,6 +1287,7 @@ fn screen_on_ordinary_events() {
     c.screen("Shop");
     c.track("b", Properties::new(), None);
     c.screen("Cart");
+    c.group("company", Some("acme"), None);
     c.track("c", Properties::new(), None);
     c.identify("user");
     c.set_user_properties(Properties::new());
@@ -1304,9 +1307,11 @@ fn screen_on_ordinary_events() {
     assert_eq!(events[1].props["$screen_name"], "Shop");
     for e in &events[2..7] {
         assert_eq!(e.props["$screen_name"], "Cart");
+        assert_eq!(e.props["$groups"], json!({"company":"acme"}));
     }
     assert_eq!(events[7].props["$screen_name"], "caller");
     assert_eq!(events[8].event, "$timing");
+    assert!(!events[8].props.contains_key("$groups"));
     assert!(!events[8].props.contains_key("$screen_name"));
 }
 

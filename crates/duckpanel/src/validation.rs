@@ -59,10 +59,15 @@ const RESERVED_EVENTS: &[(&str, &str)] = &[
 ];
 
 pub(crate) fn validate_track(name: &str, merged: &Map<String, Value>) -> Result<(), &'static str> {
+    check_reserved_event(name)?;
+    validate_event(name, merged)
+}
+
+pub(crate) fn check_reserved_event(name: &str) -> Result<(), &'static str> {
     if let Some((_, warning)) = RESERVED_EVENTS.iter().find(|(event, _)| *event == name) {
         return Err(warning);
     }
-    validate_event(name, merged)
+    Ok(())
 }
 
 pub(crate) fn validate_event(name: &str, merged: &Map<String, Value>) -> Result<(), &'static str> {

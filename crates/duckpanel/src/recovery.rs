@@ -39,6 +39,7 @@ fn context(mut p: Properties, trail: &std::collections::VecDeque<Value>) -> Vec<
 impl Shared {
     fn native_context(&self, s: &State) -> Vec<u8> {
         let mut p = Properties::from_iter([("$session_id".into(), json!(s.session.id))]);
+        s.queue.add_groups(&mut p);
         if let Some(name) = &self.perf.lock().unwrap_or_else(|e| e.into_inner()).screen {
             p.insert("$screen_name".into(), json!(name));
         }
@@ -256,6 +257,7 @@ impl Shared {
         }) else {
             return;
         };
+        s.queue.add_groups(&mut p);
         if let Some(name) = &self.perf.lock().unwrap_or_else(|e| e.into_inner()).screen {
             p.insert("$screen_name".into(), json!(name));
         }
@@ -518,6 +520,9 @@ fn parse(bytes: &[u8]) -> Option<(i64, Properties)> {
         if context[key].is_string() {
             p.insert(key.into(), context[key].clone());
         }
+    }
+    if context["$groups"].is_object() {
+        p.insert("$groups".into(), context["$groups"].clone());
     }
     if context["$trail"]
         .as_array()
