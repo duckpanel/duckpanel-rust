@@ -1,3 +1,7 @@
+#[cfg(feature = "screenshot")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod regions;
+
 use bevy_app::{App, AppExit, First, Last, Plugin};
 use bevy_ecs::error::{BevyError, ErrorContext, ErrorHandler, FallbackErrorHandler, Severity};
 use bevy_ecs::prelude::*;
