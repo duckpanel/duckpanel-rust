@@ -47,7 +47,7 @@ PASS C-ERR-3
 PASS C-ERR-4
 PASS C-ERR-5
 PASS C-ERR-6
-SKIP C-PLAT-1 The headless core has no device metadata provider.
+SKIP C-PLAT-1 The headless plugin adapter has no device metadata provider.
 PASS C-PLAT-4
 SKIP C-PLAT-5 The library cannot read the caller's package version.
 PASS C-PLAT-6
@@ -60,7 +60,7 @@ PASS C-PLAT-14
 PASS C-TIME-1
 PASS C-TIME-2
 PASS C-TIME-3
-SKIP C-PERF-1 missing capability app_start
+SKIP C-PERF-1 The plugin measures app start from frames; this headless adapter drives frames per command and does not declare it.
 PASS C-PERF-2
 PASS C-PERF-5
 SKIP C-PERF-3 missing capability frames

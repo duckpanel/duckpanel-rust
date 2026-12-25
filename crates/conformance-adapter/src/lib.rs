@@ -135,19 +135,29 @@ pub fn run(mode: Mode) -> io::Result<()> {
     if bevy {
         capabilities.push("screenshot");
     }
+    let mut skips = json!({
+        "C-PLAT-5": "The library cannot read the caller's package version.",
+        "C-PLAT-8": "Shell lifecycle callbacks require native tests.",
+        "C-PLAT-9": "Native apps have no page lifecycle.",
+    });
+    if bevy {
+        skips["C-PLAT-1"] = json!("The headless plugin adapter has no device metadata provider.");
+        skips["C-PLAT-12"] =
+            json!("The plugin has no console hook. App logs reach it only through LogWriter.");
+        skips["C-PERF-1"] = json!(
+            "The plugin measures app start from frames; this headless adapter drives frames per command and does not declare it."
+        );
+    } else {
+        skips["C-PLAT-1"] = json!("The headless core has no device metadata provider.");
+        skips["C-PLAT-11"] = json!("The core supports manual error capture only.");
+        skips["C-PLAT-12"] = json!("The core has no console hook.");
+    }
     let hello = json!({"hello": {
         "sdk": if bevy { "bevy" } else { duckpanel::SDK_NAME },
         "version": duckpanel::SDK_VERSION,
         "contract": "1.3",
         "capabilities": capabilities,
-        "skips": {
-            "C-PLAT-1": "The headless core has no device metadata provider.",
-            "C-PLAT-5": "The library cannot read the caller's package version.",
-            "C-PLAT-8": "Shell lifecycle callbacks require native tests.",
-            "C-PLAT-9": "Native apps have no page lifecycle.",
-            "C-PLAT-11": if bevy { "Automatic error hooks require native tests." } else { "The core supports manual error capture only." },
-            "C-PLAT-12": "The core has no console hook."
-        }
+        "skips": skips
     }});
     println!("{hello}");
     let mut handle = Adapter {
@@ -299,8 +309,7 @@ fn execute(c: &Value, adapter: &mut Adapter) -> Result<Value, &'static str> {
         "init" => {
             let key = string("key")?;
             let mut options = options(opts, adapter.clock.clone())?;
-            // Command-driven updates are not a game launch. The second update
-            // would otherwise insert $app_start between protocol events.
+            // Per-command frames would emit $app_start in unrelated scenarios, so this adapter omits the app_start capability.
             if adapter.mode == Mode::Bevy && opts["performance"].get("app_start").is_none() {
                 options.performance.app_start = false;
             }
