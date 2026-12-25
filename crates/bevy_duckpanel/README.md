@@ -152,7 +152,12 @@ The plugin sends the report without a picture and logs a one-time warning
 - The plugin's capture code panics.
 
 Without a window or renderer, headless apps get no pictures and a one-time
-`screenshots are not available here` warning.
+`screenshots are not available here` warning. The primary window must exist
+when the app starts: a window spawned later gets no pictures. With the feature
+on, `supply_screenshot()` has no request to answer.
+
+A marked UI node that no camera draws, such as one not laid out yet, is skipped
+rather than masked, because it is not in the picture.
 
 If a minimised or occluded window stops rendering, the SDK sends the report
 after one second without a picture. Further captures stay blocked until the
