@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Every event now carries the `release` option as `$release`, and `$environment` when the environment is not production, not only error reports.
+
 - Added a headless Bevy conformance adapter and its [contract 1.3 device report](docs/conformance/contract-1.3-bevy.txt).
 
 - Added `Options::native_crashes` for native crash reports on the next launch. The core defaults to `None` and requires `Some(true)`. Server clients never install a signal handler. Bevy and Tauri enable capture by default with `capture_errors`.

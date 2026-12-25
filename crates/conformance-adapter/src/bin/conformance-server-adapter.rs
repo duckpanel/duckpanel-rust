@@ -18,7 +18,7 @@ struct Adapter {
 }
 
 fn main() -> io::Result<()> {
-    let hello = json!({"hello":{"sdk":duckpanel::SDK_NAME,"version":duckpanel::SDK_VERSION,"contract":"1.3","capabilities":["server","context","instances","exceptions","await_flush","gzip"],"skips":{}}});
+    let hello = json!({"hello":{"sdk":duckpanel::SDK_NAME,"version":duckpanel::SDK_VERSION,"contract":"1.3","capabilities":["server","context","instances","exceptions","await_flush","gzip","release_on_events"],"skips":{}}});
     println!("{hello}");
     let mut handle = Adapter::default();
     for line in io::stdin().lines() {

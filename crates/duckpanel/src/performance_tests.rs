@@ -1044,3 +1044,89 @@ mod hang_errors {
         assert!(errors(&c).is_empty());
     }
 }
+
+#[test]
+fn release_on_events() {
+    let p = Probe::default();
+    let c = Client::new(
+        "k",
+        Options {
+            release: Some("r1".into()),
+            environment: Some("staging".into()),
+            ..p.options()
+        },
+    )
+    .unwrap();
+    c.track("a", Properties::new(), None);
+    c.identify("u");
+    c.set_user_properties(Properties::from_iter([("x".into(), 1.into())]));
+    c.time("a");
+    c.time_end("a", Properties::new());
+    c.watch_frames();
+    c.record_frame(4.);
+    wait_for_summary(&c);
+    p.advance(60000.);
+    c.run_due();
+    let events = pending(&c);
+    assert_eq!(
+        events.iter().map(|e| e.event.as_str()).collect::<Vec<_>>(),
+        ["a", "$identify", "$set", "$timing", "$frame_stats"]
+    );
+    for e in events {
+        assert_eq!(e.props["$release"], "r1");
+        assert_eq!(e.props["$environment"], "staging");
+    }
+    c.track(
+        "b",
+        Properties::from_iter([("$release".into(), "caller".into())]),
+        None,
+    );
+    assert_eq!(pending(&c).last().unwrap().props["$release"], "caller");
+}
+
+#[test]
+fn release_on_events_defaults() {
+    for (release, environment) in [("r1", None), ("r1", Some("production")), ("", None)] {
+        let c = Client::new(
+            "k",
+            Options {
+                release: Some(release.into()),
+                environment: environment.map(String::from),
+                ..Probe::default().options()
+            },
+        )
+        .unwrap();
+        c.track("a", Properties::new(), None);
+        let props = &pending(&c)[0].props;
+        assert!(!props.contains_key("$environment"));
+        assert_eq!(
+            props.get("$release"),
+            (!release.is_empty()).then_some(&json!(release))
+        );
+    }
+}
+
+#[test]
+fn release_counts_toward_track_limit() {
+    for release in [None, Some("r1".to_owned())] {
+        let p = Probe::default();
+        let c = Client::new(
+            "k",
+            Options {
+                release: release.clone(),
+                ..p.options()
+            },
+        )
+        .unwrap();
+        // Overlap automatic keys so only the release can add a 256th property.
+        let mut props = c.shared().auto.clone();
+        props.insert("$session_id".into(), "s".into());
+        for i in props.len()..255 {
+            props.insert(i.to_string(), 1.into());
+        }
+        assert_eq!(props.len(), 255);
+        c.track("full", props, None);
+        p.warnings(usize::from(release.is_some()));
+        assert_eq!(pending(&c).len(), usize::from(release.is_none()));
+    }
+}

@@ -119,6 +119,7 @@ impl Adapter {
 
 pub fn run(mode: Mode) -> io::Result<()> {
     let mut capabilities = vec![
+        "release_on_events",
         "storage",
         "sync_storage",
         "instances",

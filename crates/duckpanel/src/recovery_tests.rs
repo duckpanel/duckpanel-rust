@@ -563,3 +563,11 @@ fn a_journalled_panic_keeps_the_previous_runs_identity() {
     );
     assert_eq!(messages(p), ["Play", "old"]);
 }
+
+#[test]
+fn saved_hang_without_release_does_not_inherit_new_release() {
+    let (mut server, path) = saved_hang();
+    let errors = hang_errors(&new_run(&mut server, &path));
+    assert_eq!(errors.len(), 1);
+    assert!(!errors[0].contains_key("$release"));
+}

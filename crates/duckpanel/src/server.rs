@@ -178,6 +178,7 @@ impl ServerClient {
             ("$platform".into(), "server".into()),
             ("$runtime".into(), "rust".into()),
         ]);
+        opts.add_release_props(&mut auto);
         if let Some(v) = option_env!("DUCKPANEL_RUST_VERSION") {
             auto.insert("$runtime_version".into(), v.into());
         }

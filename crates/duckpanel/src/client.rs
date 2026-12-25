@@ -148,6 +148,15 @@ fn now() -> i64 {
         .as_millis() as i64
 }
 impl Options {
+    fn add_release_props(&self, props: &mut Properties) {
+        if let Some(r) = self.release.as_ref().filter(|r| !r.is_empty()) {
+            props.insert("$release".into(), r.clone().into());
+        }
+        if let Some(env) = self.environment.as_deref().filter(|&e| e != "production") {
+            props.insert("$environment".into(), env.into());
+        }
+    }
+
     fn lifetime(&self, input: Option<&Value>, time: i64) -> Option<Ttl> {
         match Ttl::validate(input?, time) {
             Ok(t) => Some(t),
@@ -1012,6 +1021,7 @@ impl Client {
         let time = now();
         let mut props = state.queue.registered.clone();
         props.extend(shared.auto.clone());
+        shared.options.add_release_props(&mut props);
         props.insert("$session_id".into(), state.session.id.clone().into());
         props.extend(caller.clone());
         if let Err(w) = validate_track(event, &props) {
@@ -1097,6 +1107,7 @@ impl Shared {
                 props.insert(key.into(), value.clone());
             }
         }
+        self.options.add_release_props(&mut props);
         if !summary {
             #[cfg(duckpanel_native)]
             if state.session.touch(time) {

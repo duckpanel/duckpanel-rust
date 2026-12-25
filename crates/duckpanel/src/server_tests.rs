@@ -378,3 +378,76 @@ fn server_timer_handles() {
     assert!(client.time("u", "x").is_none());
     assert_eq!(warnings.load(Ordering::Relaxed), before + 1);
 }
+
+#[test]
+fn release_on_events() {
+    for environment in ["staging", "production"] {
+        let c = ServerClient::new(
+            "key",
+            ServerOptions {
+                endpoint: "http://127.0.0.1:0".into(),
+                shutdown_timeout_ms: 0,
+                default_props: Properties::from_iter([("$release".into(), "d".into())]),
+                release: Some("r1".into()),
+                environment: Some(environment.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        c.track("u", "a", Properties::new(), Default::default());
+        c.set_user_properties("u", Properties::from_iter([("x".into(), 1.into())]));
+        c.time("u", "a").unwrap().end(Properties::new());
+        c.track(
+            "u",
+            "b",
+            Properties::from_iter([("$release".into(), "caller".into())]),
+            Default::default(),
+        );
+        c.capture_error(
+            Some("u".into()),
+            &std::io::Error::other("oops"),
+            Properties::new(),
+        );
+        let pending = c.shared().state.lock().unwrap().queue.pending.clone();
+        assert_eq!(pending.len(), 5);
+        for e in &pending {
+            assert_eq!(
+                e.props["$release"],
+                if e.event == "b" { "caller" } else { "r1" }
+            );
+            if environment == "production" && e.event != "$error" {
+                assert!(!e.props.contains_key("$environment"));
+            } else {
+                assert_eq!(e.props["$environment"], environment);
+            }
+        }
+    }
+}
+
+#[test]
+fn release_counts_toward_track_limit() {
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let w = warnings.clone();
+    let c = ServerClient::new(
+        "key",
+        ServerOptions {
+            endpoint: "http://127.0.0.1:0".into(),
+            shutdown_timeout_ms: 0,
+            release: Some("r1".into()),
+            logger: Arc::new(move |_| {
+                w.fetch_add(1, Ordering::Relaxed);
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut props = c.shared().auto.clone();
+    props.remove("$release");
+    for i in props.len()..255 {
+        props.insert(i.to_string(), 1.into());
+    }
+    assert_eq!(props.len(), 255);
+    c.track("u", "full", props, Default::default());
+    assert_eq!(warnings.load(Ordering::Relaxed), 1);
+    assert!(c.shared().state.lock().unwrap().queue.pending.is_empty());
+}
