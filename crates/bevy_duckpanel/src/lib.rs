@@ -405,6 +405,12 @@ mod tests {
             .duckpanel_screen::<Level>(|_| "Game".into());
         let mut baseline = 0;
         for (name, a) in [("bare", &mut bare), ("plugin", &mut app)] {
+            // The example's `bevy` dev-dependency turns on the multi-threaded
+            // executor, whose per-schedule bookkeeping would hide the plugin's cost.
+            let mut schedules = a.world_mut().resource_mut::<Schedules>();
+            for (_, schedule) in schedules.iter_mut() {
+                schedule.set_executor(bevy_ecs::schedule::SingleThreadedExecutor::default());
+            }
             a.update();
             a.update();
             COUNT.set(0);
