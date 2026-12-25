@@ -2382,6 +2382,9 @@ dependencies = [
 name = "conformance-adapter"
 version = "0.1.0"
 dependencies = [
+ "bevy_app",
+ "bevy_duckpanel",
+ "bevy_ecs",
  "duckpanel",
  "serde",
  "serde_json",

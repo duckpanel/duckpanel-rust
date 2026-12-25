@@ -9,3 +9,6 @@ publish = false
 duckpanel = { version = "0.1.0", path = "../duckpanel" }
 serde_json = "1"
 serde = "1"
+bevy_duckpanel = { path = "../bevy_duckpanel" }
+bevy_app = { version = "0.20", default-features = false }
+bevy_ecs = { version = "0.20", default-features = false }
