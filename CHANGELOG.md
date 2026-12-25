@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Ordinary events now carry the current screen as `$screen_name`.
+
 - The first event of each session now carries `$session_start: true`.
 
 - `$session_start`, `$groups`, `$referrer_host` and `$utm_*` passed by the app are dropped with a warning; only the SDK sets them. `$group_set` can no longer be tracked directly.

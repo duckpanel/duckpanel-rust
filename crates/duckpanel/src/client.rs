@@ -1042,6 +1042,9 @@ impl Client {
         let mut props = state.queue.registered.clone();
         props.extend(shared.auto.clone());
         shared.options.add_release_props(&mut props);
+        if let Some(screen) = &shared.perf.lock().unwrap_or_else(|e| e.into_inner()).screen {
+            props.insert("$screen_name".into(), screen.clone().into());
+        }
         // A rejected track must not extend or renew the session.
         let mut session = state.session.clone();
         session.touch(time);

@@ -333,6 +333,7 @@ fn summary_window() {
     let events = pending(&c);
     assert_eq!(events.len(), 3);
     for e in &events {
+        assert!(!e.props.contains_key("$screen_name"));
         assert!(!e.props.contains_key("$session_id"));
         assert!(!e.props.contains_key("$session_start"));
         assert!(!e.props.contains_key("plan"));
@@ -1275,4 +1276,62 @@ fn session_mark_taken_by_first_timing() {
     assert_eq!(events[0].event, "$timing");
     assert_eq!(events[0].props["$session_start"], true);
     assert!(!events[1].props.contains_key("$session_start"));
+}
+
+#[test]
+fn screen_on_ordinary_events() {
+    let c = Probe::default().client();
+    c.track("a", Properties::new(), None);
+    c.screen("Shop");
+    c.track("b", Properties::new(), None);
+    c.screen("Cart");
+    c.track("c", Properties::new(), None);
+    c.identify("user");
+    c.set_user_properties(Properties::new());
+    c.set_once(Properties::new());
+    c.increment("items", None);
+    c.screen("X");
+    c.track(
+        "override",
+        Properties::from_iter([("$screen_name".into(), "caller".into())]),
+        None,
+    );
+    c.time("checkout");
+    c.time_end("checkout", Properties::new());
+
+    let events = pending(&c);
+    assert!(!events[0].props.contains_key("$screen_name"));
+    assert_eq!(events[1].props["$screen_name"], "Shop");
+    for e in &events[2..7] {
+        assert_eq!(e.props["$screen_name"], "Cart");
+    }
+    assert_eq!(events[7].props["$screen_name"], "caller");
+    assert_eq!(events[8].event, "$timing");
+    assert!(!events[8].props.contains_key("$screen_name"));
+}
+
+#[test]
+fn screen_set_while_opted_out_applies_after_opt_in() {
+    let c = Probe::default().client();
+    c.opt_out();
+    c.screen("Cart");
+    c.opt_in();
+    c.track("back", Properties::new(), None);
+    assert_eq!(pending(&c)[0].props["$screen_name"], "Cart");
+}
+
+#[test]
+fn screen_counts_toward_track_limit() {
+    let p = Probe::default();
+    let c = p.client();
+    c.screen("Cart");
+    // Overlap automatic keys and bypass the session mark to isolate the screen.
+    let mut props = c.shared().auto.clone();
+    props.insert("$session_id".into(), "other".into());
+    for i in props.len()..255 {
+        props.insert(i.to_string(), 1.into());
+    }
+    c.track("full", props, None);
+    assert!(pending(&c).is_empty());
+    p.warnings(1);
 }
