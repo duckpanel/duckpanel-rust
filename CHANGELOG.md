@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Server client: `TrackOptions::groups` sends accounts on one event; `group(distinct_id, type, id, properties)` sends `$group_set`.
+
 - New `group(type, id, properties)`: events carry the app's current accounts as `$groups`, remembered across launches and forgotten on `reset`.
 
 - Ordinary events now carry the current screen as `$screen_name`.

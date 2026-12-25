@@ -44,6 +44,7 @@ impl Default for ServerOptions {
 }
 #[derive(Default, Clone)]
 pub struct TrackOptions {
+    pub groups: Option<std::collections::BTreeMap<String, String>>,
     pub time: Option<i64>,
     pub ttl: Option<Value>,
 }
@@ -234,6 +235,15 @@ impl ServerClient {
     ) {
         self.request(id).track(event, props, options)
     }
+    pub fn group(
+        &self,
+        distinct_id: impl Into<Value>,
+        kind: &str,
+        id: &str,
+        props: Option<Properties>,
+    ) {
+        self.request(distinct_id).group(kind, id, props)
+    }
     pub fn set_user_properties(&self, id: impl Into<Value>, props: Properties) {
         self.request(id).set_user_properties(props)
     }
@@ -307,11 +317,53 @@ impl ServerContext {
             return;
         };
         crate::validation::drop_reserved(&mut props, s.opts.logger.as_ref());
+        if let Some(groups) = &options.groups {
+            if groups.len() <= 5
+                && groups
+                    .iter()
+                    .all(|(kind, id)| valid_group_type(kind) && valid_group_id(id))
+            {
+                props.insert("$groups".into(), json!(groups));
+            } else {
+                (s.opts.logger)("duckpanel: invalid groups option");
+            }
+        }
         let merged = self.merged_props(props);
         if let Err(w) = validate_track(event, &merged) {
             s.state.lock().unwrap().queue.record_drop();
             return (s.opts.logger)(w);
         }
+        self.enqueue_event(distinct_id, event, merged, options)
+    }
+    pub fn group(&self, kind: &str, id: &str, props: Option<Properties>) {
+        let Some((s, distinct_id)) = self.valid() else {
+            return;
+        };
+        if !valid_group_type(kind) || !valid_group_id(id) {
+            return (s.opts.logger)("duckpanel: invalid group type or id");
+        }
+        let Some(props) = props else { return };
+        if let Err(w) = validate_event("$group_set", &props) {
+            return (s.opts.logger)(w);
+        }
+        let merged = self.merged_props(Properties::from_iter([
+            ("$group_type".into(), kind.into()),
+            ("$group_id".into(), id.into()),
+            ("$set".into(), props.into()),
+        ]));
+        if let Err(w) = validate_event("$group_set", &merged) {
+            return (s.opts.logger)(w);
+        }
+        self.enqueue_event(distinct_id, "$group_set", merged, Default::default())
+    }
+    fn enqueue_event(
+        &self,
+        distinct_id: String,
+        event: &str,
+        merged: Properties,
+        options: TrackOptions,
+    ) {
+        let s = self.client.shared();
         let time = options.time.unwrap_or_else(now);
         let ttl = if event.starts_with('$') {
             None

@@ -18,7 +18,7 @@ struct Adapter {
 }
 
 fn main() -> io::Result<()> {
-    let hello = json!({"hello":{"sdk":duckpanel::SDK_NAME,"version":duckpanel::SDK_VERSION,"contract":"1.3","capabilities":["server","context","instances","exceptions","await_flush","gzip","release_on_events"],"skips":{}}});
+    let hello = json!({"hello":{"sdk":duckpanel::SDK_NAME,"version":duckpanel::SDK_VERSION,"contract":"1.3","capabilities":["server","context","instances","exceptions","await_flush","gzip","release_on_events","groups"],"skips":{}}});
     println!("{hello}");
     let mut handle = Adapter::default();
     for line in io::stdin().lines() {
@@ -120,7 +120,7 @@ fn execute(c: &Value, adapter: &mut Adapter) -> Result<Value, &'static str> {
             adapter.client.take();
             return Ok(Value::Null);
         }
-        "time" | "time_end" | "context" | "track" | "set" | "set_once" | "add"
+        "time" | "time_end" | "context" | "group" | "track" | "set" | "set_once" | "add"
         | "capture_error" | "flush" | "shutdown" => {}
         _ => return Err("unsupported command"),
     }
@@ -161,10 +161,26 @@ fn execute(c: &Value, adapter: &mut Adapter) -> Result<Value, &'static str> {
             .get(string("timer")?)
             .ok_or("unknown timer")?
             .end(props("props")?),
+        "group" => {
+            let Ok(properties) = c.get("props").map(decode).transpose() else {
+                warning("duckpanel: group properties must be an object");
+                return Ok(Value::Null);
+            };
+            request().group(
+                c["type"].as_str().unwrap_or_default(),
+                c["group_id"].as_str().unwrap_or_default(),
+                properties,
+            );
+        }
         "track" => request().track(
             string("event")?,
             props("props")?,
             TrackOptions {
+                groups: opts.get("groups").and_then(|v| {
+                    decode(v)
+                        .map_err(|_| warning("duckpanel: invalid groups option"))
+                        .ok()
+                }),
                 time: opts.get("time").map(decode).transpose()?,
                 ttl: opts.get("ttl").cloned(),
             },

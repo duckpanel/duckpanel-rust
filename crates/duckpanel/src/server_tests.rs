@@ -491,3 +491,79 @@ fn session_mark_reserved_on_server() {
         assert!(!events[0].props.contains_key(k));
     }
 }
+
+#[test]
+fn server_groups() {
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let w = warnings.clone();
+    let c = ServerClient::new(
+        "key",
+        ServerOptions {
+            endpoint: "http://127.0.0.1:0".into(),
+            shutdown_timeout_ms: 0,
+            release: Some("v1".into()),
+            default_props: Properties::from_iter([("base".into(), 1.into())]),
+            logger: Arc::new(move |_| {
+                w.fetch_add(1, Ordering::Relaxed);
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ctx = c.context("u", Properties::from_iter([("request".into(), 2.into())]));
+    let options = |groups| TrackOptions {
+        groups: Some(groups),
+        ..Default::default()
+    };
+    let company = std::collections::BTreeMap::from([("company".to_owned(), "acme".to_owned())]);
+    ctx.track("with", Properties::new(), options(company.clone()));
+    ctx.track(
+        "overflow",
+        (0..255).map(|i| (i.to_string(), 1.into())).collect(),
+        options(company),
+    );
+    assert_eq!(warnings.load(Ordering::Relaxed), 1);
+    for groups in [
+        [("Company".into(), "a".into())].into(),
+        [("company".into(), String::new())].into(),
+        [("company".into(), "界".repeat(256))].into(),
+        (0..6).map(|i| (i.to_string(), "a".into())).collect(),
+    ] {
+        ctx.track("invalid", Properties::new(), options(groups));
+    }
+    c.group("u", "company", "acme", None);
+    assert_eq!(warnings.load(Ordering::Relaxed), 5);
+    let props = || Some(Properties::from_iter([("plan".into(), "pro".into())]));
+    c.group(3, "company", "acme", props());
+    ctx.group("Company", "acme", props());
+    ctx.group("company", "", None);
+    ctx.group(
+        "company",
+        "acme",
+        Some((0..256).map(|i| (i.to_string(), 1.into())).collect()),
+    );
+    assert_eq!(warnings.load(Ordering::Relaxed), 9);
+    ctx.with_id("user-2").group("company", "acme", props());
+    ctx.group("company", &"界".repeat(255), props());
+    ctx.track("without", Properties::new(), Default::default());
+    let state = c.shared().state.lock().unwrap();
+    let events = &state.queue.pending;
+    assert_eq!(events.len(), 8);
+    assert_eq!(events[0].props["$groups"], json!({"company":"acme"}));
+    assert!(
+        events
+            .iter()
+            .skip(1)
+            .all(|e| !e.props.contains_key("$groups"))
+    );
+    let e = &events[5];
+    assert_eq!(e.event, "$group_set");
+    assert_eq!(e.distinct_id, "user-2");
+    assert_eq!(e.props["$group_type"], "company");
+    assert_eq!(e.props["$group_id"], "acme");
+    assert_eq!(e.props["$set"], json!({"plan":"pro"}));
+    assert_eq!(e.props["base"], 1);
+    assert_eq!(e.props["request"], 2);
+    assert_eq!(e.props["$release"], "v1");
+    assert_eq!(events[6].distinct_id, "u");
+}

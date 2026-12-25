@@ -380,6 +380,17 @@ thread_local! {
     // can batch what the journal or recovery queued at launch.
     pub(crate) static HOLD_NEW_WORKERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+fn valid_group_type(kind: &str) -> bool {
+    (1..=40).contains(&kind.len())
+        && kind
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn valid_group_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().nth(255).is_none()
+}
+
 impl Client {
     #[cfg(test)]
     pub(crate) fn hold_worker(&self, on: bool) {
@@ -1043,11 +1054,7 @@ impl Client {
     #[doc(hidden)]
     pub fn group_value(&self, kind: &str, id: &Value, props: Option<&Value>) {
         self.active(Snapshot::Immediate, |s| {
-            if !(1..=40).contains(&kind.len())
-                || !kind
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-            {
+            if !valid_group_type(kind) {
                 return Err("duckpanel: invalid group type");
             }
             if let Some(p) = props {
@@ -1062,7 +1069,7 @@ impl Client {
             } else {
                 let id = id
                     .as_str()
-                    .filter(|v| !v.is_empty() && v.chars().nth(255).is_none())
+                    .filter(|v| valid_group_id(v))
                     .ok_or("duckpanel: invalid group id")?;
                 if s.queue.groups.len() >= 5 && !s.queue.groups.contains_key(kind) {
                     return Err("duckpanel: at most five group types");
