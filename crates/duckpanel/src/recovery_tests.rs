@@ -620,3 +620,15 @@ fn native_context_tracks_groups() {
     client.group("company", None, None);
     assert!(context().get("$groups").is_none());
 }
+
+#[test]
+fn native_context_omits_empty_release() {
+    let mut server = Server::new();
+    server.options.release = Some(String::new());
+    let client = server.client();
+    let shared = client.shared();
+    let state = shared.state.lock().unwrap();
+    let context: Value = serde_json::from_slice(&shared.native_context(&state)).unwrap();
+    drop(state);
+    assert!(context.get("$release").is_none());
+}

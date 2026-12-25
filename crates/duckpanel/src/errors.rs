@@ -282,6 +282,7 @@ impl Client {
         let mut base = shared.auto.clone();
         base.insert("$session_id".into(), state.session.id.clone().into());
         base.extend(p);
+        base.remove("$groups");
         state.queue.add_groups(&mut base);
         base.remove("$session_start");
         state.session.add_mark(&mut base);

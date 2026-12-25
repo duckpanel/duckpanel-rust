@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Server client: `TrackOptions::groups` sends accounts on one event; `group(distinct_id, type, id, properties)` sends `$group_set`.
+- Server client: `TrackOptions::groups` is a new public field for sending accounts on one event. Use `..Default::default()` when constructing `TrackOptions`. The method `group(distinct_id, type, id, properties)` sends `$group_set`.
 
 - New `group(type, id, properties)`: events carry the app's current accounts as `$groups`, remembered across launches and forgotten on `reset`.
 

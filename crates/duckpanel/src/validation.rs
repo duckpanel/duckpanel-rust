@@ -1,6 +1,12 @@
 use serde_json::{Map, Value};
 
 pub(crate) fn drop_reserved(props: &mut Map<String, Value>, logger: &dyn Fn(&str)) {
+    if let Some(message) = remove_reserved(props) {
+        logger(message);
+    }
+}
+
+pub(crate) fn remove_reserved(props: &mut Map<String, Value>) -> Option<&'static str> {
     let before = props.len();
     for key in [
         "$session_start",
@@ -14,9 +20,7 @@ pub(crate) fn drop_reserved(props: &mut Map<String, Value>, logger: &dyn Fn(&str
     ] {
         props.remove(key);
     }
-    if props.len() != before {
-        logger("duckpanel: reserved properties dropped");
-    }
+    (props.len() != before).then_some("duckpanel: reserved properties dropped")
 }
 
 const RESERVED_EVENTS: &[(&str, &str)] = &[

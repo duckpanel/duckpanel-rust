@@ -943,9 +943,8 @@ impl Client {
         }
     }
 
-    pub fn register(&self, mut props: Properties) {
-        crate::validation::drop_reserved(&mut props, self.shared().options.logger.as_ref());
-        self.active(Snapshot::Immediate, |s| {
+    pub fn register(&self, props: Properties) {
+        self.active_props(Snapshot::Immediate, props, |s, props| {
             s.queue.registered.extend(props);
             Ok(())
         })
@@ -992,6 +991,22 @@ impl Client {
             None,
         )
     }
+    fn active_props(
+        &self,
+        snapshot: Snapshot,
+        mut props: Properties,
+        change: impl FnOnce(&mut State, Properties) -> Result<(), &'static str>,
+    ) {
+        let mut warning = None;
+        self.active(snapshot, |state| {
+            warning = crate::validation::remove_reserved(&mut props);
+            change(state, props)
+        });
+        if let Some(message) = warning {
+            (self.shared().options.logger)(message);
+        }
+    }
+
     fn active(&self, snapshot: Snapshot, f: impl FnOnce(&mut State) -> Result<(), &'static str>) {
         let state = self.shared().state.lock().unwrap();
         if !state.opted_out {
@@ -1098,9 +1113,8 @@ impl Client {
         })
     }
 
-    pub fn track(&self, event: &str, mut props: Properties, ttl: Option<Value>) {
-        crate::validation::drop_reserved(&mut props, self.shared().options.logger.as_ref());
-        self.active(Snapshot::Coalesce, |s| {
+    pub fn track(&self, event: &str, props: Properties, ttl: Option<Value>) {
+        self.active_props(Snapshot::Coalesce, props, |s, props| {
             if let Err(w) = crate::validation::check_reserved_event(event) {
                 s.queue.record_drop();
                 return Err(w);

@@ -46,7 +46,7 @@ impl Shared {
         if let Some(v) = self.auto.get("$app_version") {
             p.insert("$app_version".into(), v.clone());
         }
-        if let Some(v) = &self.options.release {
+        if let Some(v) = self.options.release.as_deref().filter(|v| !v.is_empty()) {
             p.insert("$release".into(), json!(v));
         }
         p.insert(

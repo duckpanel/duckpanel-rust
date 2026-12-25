@@ -600,3 +600,36 @@ fn groups_validate_before_mutation() {
         json!({"a":long,"b":"1","c":"1","d":"1","e":"1"})
     );
 }
+
+#[test]
+fn opted_out_reserved_groups_are_silent() {
+    let mut o = options();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    o.logger = Arc::new(move |s| sink.lock().unwrap().push(s.to_owned()));
+    let c = Client::new("k", o).unwrap();
+    c.opt_out();
+    let p = props(json!({"$groups":{"team":"fake"}}));
+    c.register(p.clone());
+    c.track("ignored", p, None);
+    assert!(snapshot(&c).0.is_empty());
+    let warnings = lines.lock().unwrap().clone();
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn live_error_groups_ignore_hook_values() {
+    let mut o = options();
+    o.capture_errors = true;
+    o.before_send = Some(Arc::new(|mut report| {
+        report.insert("$groups".into(), json!({"team":"fake"}));
+        Some(report)
+    }));
+    let c = Client::new("k", o).unwrap();
+    c.capture_error(&std::io::Error::other("first"), Properties::new());
+    c.group("company", Some("acme"), None);
+    c.capture_error(&std::io::Error::other("second"), Properties::new());
+    let events = snapshot(&c).0;
+    assert!(!events[0].props.contains_key("$groups"));
+    assert_eq!(events[1].props["$groups"], json!({"company":"acme"}));
+}
