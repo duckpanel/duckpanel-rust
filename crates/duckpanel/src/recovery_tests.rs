@@ -604,3 +604,19 @@ fn session_mark_after_recovery() {
         hang_errors(&c);
     }
 }
+
+#[test]
+fn native_context_tracks_groups() {
+    let server = Server::new();
+    let client = server.client();
+    let context = || {
+        let shared = client.shared();
+        let state = shared.state.lock().unwrap();
+        serde_json::from_slice::<Value>(&shared.native_context(&state)).unwrap()
+    };
+    assert!(context().get("$groups").is_none());
+    client.group("company", Some("acme"), None);
+    assert_eq!(context()["$groups"], json!({"company":"acme"}));
+    client.group("company", None, None);
+    assert!(context().get("$groups").is_none());
+}

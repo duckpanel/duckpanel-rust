@@ -585,6 +585,8 @@ fn groups_validate_before_mutation() {
         c.group_value("a", &json!("x"), Some(&p));
     }
     assert_eq!(lines.lock().unwrap().len(), 10);
+    let saved = serde_json::to_value(&c.shared().state.lock().unwrap().queue).unwrap();
+    assert_eq!(saved["dropped"], 0);
     c.track(
         "full",
         (0..255).map(|i| (i.to_string(), json!(i))).collect(),

@@ -1124,7 +1124,9 @@ impl Client {
         state.queue.add_groups(&mut props);
         session.add_mark(&mut props);
         if let Err(w) = validate_event(event, &props) {
-            state.queue.record_drop();
+            if event != "$group_set" {
+                state.queue.record_drop();
+            }
             return Err(w);
         }
         state.session = session;

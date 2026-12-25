@@ -523,6 +523,7 @@ fn capture_panic(shared: &Shared, info: &std::panic::PanicHookInfo<'_>) -> Optio
     p.insert("$repeats".into(), json!(repeats));
     p.insert("$handled".into(), false.into());
     p.insert("$fatal".into(), true.into());
+    // Keep before_send from overriding the groups captured with the panic.
     p.remove("$groups");
     props.extend(p);
     props.remove("$session_start");
