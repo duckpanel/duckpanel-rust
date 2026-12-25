@@ -1,8 +1,12 @@
 //! cargo run -p bevy_duckpanel --example screenshot --features screenshot
+//! A system error captures a static scene and uploads a JPEG to a loopback receiver.
+//! DuckpanelMask marks the secret label and orange sprite. Text inputs are masked automatically.
+//! The proof checks that those three regions are black and the safe label and cyan sprite stay bright.
+//! Approximate main-thread timings span First to Last, excluding rendering and vsync.
 use bevy::{
     image::{CompressedImageFormats, ImageType},
     prelude::*,
-    render::view::screenshot::ScreenshotCaptured,
+    render::view::screenshot::{Screenshot, ScreenshotCaptured},
     text::EditableText,
     ui_widgets::TextInput,
 };
@@ -14,9 +18,13 @@ use std::{
     net::TcpListener,
     path::Path,
     sync::mpsc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
+const FAIL_FRAME: usize = 60;
+const EXPECTED_RECTS: usize = 5;
+const BLACK_THRESHOLD: u8 = 24;
+const INSET: f32 = 4.;
 const JPEG: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../target/screenshot-proof.jpg"
@@ -24,7 +32,7 @@ const JPEG: &str = concat!(
 
 fn reply(batch: Value) -> Value {
     let mut tokens = vec![];
-    for event in batch["events"].as_array().unwrap() {
+    for event in batch["events"].as_array().into_iter().flatten() {
         if event["event"] == "$error"
             && let Some(files) = event["props"]["$attachments"].as_array()
         {
@@ -41,39 +49,59 @@ fn reply(batch: Value) -> Value {
 
 fn serve(listener: TcpListener, tx: mpsc::Sender<Vec<u8>>) {
     for socket in listener.incoming() {
-        let mut socket = socket.unwrap();
-        let mut reader = BufReader::new(&socket);
-        let mut lines = reader.by_ref().lines().map(Result::unwrap);
-        let request = lines.next().unwrap();
-        let mut length = 0;
-        for line in lines.take_while(|l| !l.is_empty()) {
-            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                length = n.trim().parse().unwrap();
-            }
-        }
-        let mut bytes = vec![0; length];
-        reader.read_exact(&mut bytes).unwrap();
-        let upload = request.starts_with("PUT /v1/attachments/");
-        let mut body = "{}".to_owned();
-        if upload {
-            std::fs::write(JPEG, &bytes).unwrap();
-        } else if request.starts_with("POST /v1/batch?") {
-            let batch = if bytes.starts_with(&[0x1f, 0x8b]) {
-                serde_json::from_reader(flate2::read::GzDecoder::new(&bytes[..])).unwrap()
-            } else {
-                serde_json::from_slice(&bytes).unwrap()
-            };
-            body = reply(batch).to_string();
-        }
-        let len = body.len();
-        let headers = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {len}");
-        write!(socket, "{headers}\r\n\r\n{body}").unwrap();
-        if upload {
-            let _ = tx.send(bytes);
+        if let Err(error) = receive(socket, &tx) {
+            eprintln!("Loopback receiver: {error}");
         }
     }
 }
 
+fn receive(socket: std::io::Result<std::net::TcpStream>, tx: &mpsc::Sender<Vec<u8>>) -> Result {
+    let mut socket = socket?;
+    let timeout = Some(Duration::from_secs(2));
+    socket.set_read_timeout(timeout)?;
+    socket.set_write_timeout(timeout)?;
+    let mut reader = BufReader::new(&socket);
+    let mut lines = reader.by_ref().lines();
+    let Some(Ok(request)) = lines.next() else {
+        return Ok(());
+    };
+    let mut length = 0;
+    for line in lines {
+        let line = line?;
+        if line.is_empty() {
+            break;
+        }
+        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = n.trim().parse::<usize>()?;
+        }
+    }
+    let mut bytes = Vec::new();
+    reader.take(length as u64).read_to_end(&mut bytes)?;
+    if bytes.len() != length {
+        return Err("incomplete request".into());
+    }
+    let upload = request.starts_with("PUT /v1/attachments/");
+    let mut body = "{}".to_owned();
+    if upload {
+        std::fs::write(JPEG, &bytes)?;
+    } else if request.starts_with("POST /v1/batch?") {
+        let batch = if bytes.starts_with(&[0x1f, 0x8b]) {
+            serde_json::from_reader(flate2::read::GzDecoder::new(&bytes[..]))?
+        } else {
+            serde_json::from_slice(&bytes)?
+        };
+        body = reply(batch).to_string();
+    }
+    let len = body.len();
+    let headers = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {len}");
+    write!(socket, "{headers}\r\n\r\n{body}")?;
+    if upload {
+        let _ = tx.send(bytes);
+    }
+    Ok(())
+}
+
+/// Region label and whether its pixels should be masked.
 #[derive(Component, Copy, Clone)]
 struct Check(&'static str, bool);
 
@@ -122,56 +150,30 @@ struct Proof {
     wanted: bool,
     request: Option<usize>,
     arrival: Option<usize>,
-    regions: Vec<(Check, Rect)>,
 }
 
 fn fail(mut proof: ResMut<Proof>) -> Result {
-    if proof.frames.len() == 60 {
+    if proof.frames.len() == FAIL_FRAME {
         proof.fired = Some(Instant::now());
         return Err(BevyError::error("screenshot proof"));
     }
     Ok(())
 }
 
-// Static, axis-aligned scene. Store normalized coordinates so JPEG resizing is harmless.
-fn measure(
-    mut proof: ResMut<Proof>,
-    dp: Res<Duckpanel>,
-    window: Single<&Window>,
-    camera: Single<(&Camera, &GlobalTransform)>,
-    ui: Query<(&Check, &ComputedNode, &UiGlobalTransform)>,
-    sprites: Query<(&Check, &Sprite, &GlobalTransform)>,
-) {
-    if proof.wanted && !dp.screenshot_wanted() && proof.request.is_none() {
+fn measure(mut proof: ResMut<Proof>, dp: Res<Duckpanel>, shots: Query<(), Added<Screenshot>>) {
+    // A screenshot spawned in PostUpdate also catches requests between samples.
+    let wanted = dp.screenshot_wanted();
+    if proof.request.is_none() && (proof.wanted || !shots.is_empty()) && !wanted {
         proof.request = Some(proof.frames.len());
-        let size = window.physical_size().as_vec2();
-        for (&check, node, t) in &ui {
-            let half = node.size * 0.5;
-            let center = t.transform_point2(Vec2::ZERO);
-            let rect = Rect::from_corners((center - half) / size, (center + half) / size);
-            proof.regions.push((check, rect));
-        }
-        for (&check, sprite, t) in &sprites {
-            let half = sprite.custom_size.unwrap() * 0.5;
-            let project = |p: Vec2| {
-                camera
-                    .0
-                    .world_to_viewport(camera.1, t.transform_point(p.extend(0.)))
-                    .unwrap()
-                    * window.scale_factor()
-                    / size
-            };
-            proof
-                .regions
-                .push((check, Rect::from_corners(project(-half), project(half))));
-        }
     }
+    proof.wanted = wanted;
     let ms = proof.start.unwrap().elapsed().as_secs_f64() * 1000.;
     proof.frames.push(ms);
 }
 
-fn verify(bytes: &[u8], proof: &Proof) -> bool {
-    println!("{JPEG} ({} bytes)", bytes.len());
+fn verify(bytes: &[u8], regions: Vec<(Check, Rect)>) -> bool {
+    let path = std::fs::canonicalize(JPEG).unwrap();
+    println!("{} ({} bytes)", path.display(), bytes.len());
     let kind = ImageType::Extension("jpg");
     let formats = CompressedImageFormats::NONE;
     let image = Image::from_buffer(bytes, kind, formats, true, default(), default())
@@ -180,11 +182,11 @@ fn verify(bytes: &[u8], proof: &Proof) -> bool {
         .unwrap()
         .into_rgba8();
     let size = Vec2::new(image.width() as f32, image.height() as f32);
-    let mut ok = proof.regions.len() == 5;
+    let mut ok = regions.len() == EXPECTED_RECTS;
     let mut all_black = ok;
-    for &(Check(label, masked), rect) in &proof.regions {
-        let min = (rect.min * size).ceil().as_uvec2() + 4;
-        let max = ((rect.max * size).floor() - 4.).as_uvec2();
+    for (Check(label, masked), rect) in regions {
+        let min = ((rect.min * size).ceil() + INSET).as_uvec2();
+        let max = ((rect.max * size).floor() - INSET).as_uvec2();
         let mut peak = 0;
         let mut sum = 0u64;
         let mut count = 0;
@@ -197,7 +199,7 @@ fn verify(bytes: &[u8], proof: &Proof) -> bool {
                 }
             }
         }
-        let black = count > 0 && peak <= 24;
+        let black = count > 0 && peak <= BLACK_THRESHOLD;
         all_black &= black;
         let pass = if masked { black } else { sum > 60 * count };
         println!("{} {label}", if pass { "PASS" } else { "FAIL" });
@@ -210,6 +212,10 @@ fn verify(bytes: &[u8], proof: &Proof) -> bool {
 }
 
 fn finish(
+    window: Single<&Window>,
+    camera: Single<(&Camera, &GlobalTransform)>,
+    ui: Query<(&Check, &ComputedNode, &UiGlobalTransform)>,
+    sprites: Query<(&Check, &Sprite, &GlobalTransform)>,
     proof: Res<Proof>,
     rx: NonSend<mpsc::Receiver<Vec<u8>>>,
     mut exit: MessageWriter<AppExit>,
@@ -227,7 +233,27 @@ fn finish(
             frames[request],
             &frames[arrival..=arrival + 3]
         );
-        exit.write(if verify(&bytes, &proof) {
+        let mut regions = Vec::with_capacity(EXPECTED_RECTS);
+        let size = window.physical_size().as_vec2();
+        for (&check, node, t) in &ui {
+            let half = node.size * 0.5;
+            let center = t.transform_point2(Vec2::ZERO);
+            let rect = Rect::from_corners((center - half) / size, (center + half) / size);
+            regions.push((check, rect));
+        }
+        for (&check, sprite, t) in &sprites {
+            let half = sprite.custom_size.unwrap() * 0.5;
+            let project = |p: Vec2| {
+                camera
+                    .0
+                    .world_to_viewport(camera.1, t.transform_point(p.extend(0.)))
+                    .unwrap()
+                    * window.scale_factor()
+                    / size
+            };
+            regions.push((check, Rect::from_corners(project(-half), project(half))));
+        }
+        exit.write(if verify(&bytes, regions) {
             AppExit::Success
         } else {
             AppExit::error()
@@ -245,9 +271,10 @@ fn main() -> AppExit {
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || serve(listener, tx));
-    let storage = Path::new(JPEG).with_file_name(format!("proof-{}", addr.port()));
-    let wanted = |mut p: ResMut<Proof>, dp: Res<Duckpanel>| p.wanted = dp.screenshot_wanted();
-    App::new()
+    let storage =
+        Path::new(JPEG).with_file_name(format!("proof-{}-{}", std::process::id(), addr.port()));
+    std::fs::create_dir(&storage).unwrap();
+    let result = App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "duckpanel screenshot proof".into(),
@@ -263,7 +290,7 @@ fn main() -> AppExit {
                 attach_screenshot: true,
                 capture_errors: true,
                 flush_at: 1,
-                storage_directory: Some(storage),
+                storage_directory: Some(storage.clone()),
                 ..default()
             },
         })
@@ -271,17 +298,25 @@ fn main() -> AppExit {
         .insert_non_send(rx)
         .init_resource::<Proof>()
         .add_systems(Startup, scene)
-        .add_systems(First, |mut p: ResMut<Proof>| p.start = Some(Instant::now()))
-        .add_systems(Update, (fail, wanted).chain())
+        .add_systems(First, |mut p: ResMut<Proof>, dp: Res<Duckpanel>| {
+            p.start = Some(Instant::now());
+            p.wanted |= dp.screenshot_wanted();
+        })
+        .add_systems(Update, fail)
         .add_observer(|_: On<ScreenshotCaptured>, mut p: ResMut<Proof>| {
             p.arrival = Some(p.frames.len())
         })
         .add_systems(Last, (measure, finish).chain())
-        .run()
+        .run();
+    if let Err(error) = std::fs::remove_dir_all(storage) {
+        eprintln!("Could not remove proof storage: {error}");
+    }
+    result
 }
 
 #[test]
 fn accepts_only_screenshots() {
+    assert_eq!(reply(json!({})), json!({}));
     let batch = json!({"events":[{"event":"$error","props":{"$attachments":[
         {"kind":"logs","id":"a"},{"kind":"screenshot","id":"b"},{"kind":"screenshot","id":"c"}
     ]}}]});

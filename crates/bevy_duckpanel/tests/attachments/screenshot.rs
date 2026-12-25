@@ -394,22 +394,29 @@ fn replaced_window_allows_retry() {
 #[test]
 fn undrawn_window_warns_once_and_skips_only_fully_transparent_frames() {
     let (reports, _, messages) = exercise_with_receiver(true, true, true, 0, |app, clock, rx| {
-        for alpha in [0, 0, 1] {
+        use TextureFormat::{Bgra8UnormSrgb, Rgba8UnormSrgb};
+        let mut uploads = vec![];
+        for (format, pixel) in [
+            (Bgra8UnormSrgb, [0; 4]),
+            (Rgba8UnormSrgb, [0; 4]),
+            (Bgra8UnormSrgb, [10, 50, 240, 1]),
+            (Rgba8UnormSrgb, [240, 50, 10, 1]),
+        ] {
             let mut image = frame();
-            image.texture_descriptor.format = TextureFormat::Bgra8UnormSrgb;
+            image.texture_descriptor.format = format;
             let data = image.data.as_mut().unwrap();
             data.fill(0);
-            *data.last_mut().unwrap() = alpha;
+            data[..4].copy_from_slice(&pixel);
             request(app);
             deliver(app, image);
             let entity = shots(app)[0];
             app.world_mut().despawn(entity);
-            assert_eq!(
-                rx.recv_timeout(Duration::from_secs(10)).unwrap().is_some(),
-                alpha != 0
-            );
+            let upload = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(upload.is_some(), pixel[3] != 0);
+            uploads.extend(upload);
             clock.fetch_add(2000, Relaxed);
         }
+        assert_eq!(uploads[0], uploads[1]);
     });
     assert_eq!(
         reports
