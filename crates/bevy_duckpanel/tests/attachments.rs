@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 
+static LOCK: Mutex<()> = Mutex::new(());
 static CALLS: AtomicUsize = AtomicUsize::new(0);
 fn previous(mut error: BevyError, _: ErrorContext) {
     CALLS.fetch_add(1, Relaxed);
@@ -88,7 +89,6 @@ fn run_with_writer(
     before_attachment: Option<duckpanel::BeforeAttachment>,
     exercise: impl FnOnce(&mut App),
 ) -> Vec<Value> {
-    static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     CALLS.store(0, Relaxed);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -119,6 +119,14 @@ fn run_with_writer(
         },
     })
     .insert_resource(FallbackErrorHandler(previous));
+    #[cfg(feature = "screenshot")]
+    if shots {
+        app.insert_sub_app(bevy_render::RenderApp, bevy_app::SubApp::new());
+        app.world_mut()
+            .spawn((bevy_window::Window::default(), bevy_window::PrimaryWindow));
+        app.finish();
+        app.cleanup();
+    }
     writer.write_all(b"loading").unwrap();
     writer.flush().unwrap();
     app.update();
@@ -312,3 +320,7 @@ fn device_log_binds_at_build() {
     assert_eq!(reports[0]["$attachments"][0]["kind"], "log");
     assert_eq!(rx.try_recv().unwrap().unwrap(), ["loading"]);
 }
+
+#[cfg(feature = "screenshot")]
+#[path = "attachments/screenshot.rs"]
+mod screenshot;

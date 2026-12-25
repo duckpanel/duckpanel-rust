@@ -16,6 +16,10 @@ use std::{
 #[derive(Component)]
 pub struct DuckpanelNoCapture;
 
+/// Black out this UI node or world entity in screenshots.
+#[derive(Component)]
+pub struct DuckpanelMask;
+
 #[derive(Default)]
 struct Pending {
     wanted: AtomicBool,
@@ -82,6 +86,16 @@ impl HttpCall {
 }
 
 impl Duckpanel {
+    fn install_screenshot_source(&self) {
+        let slot = self.pending.clone();
+        self.client
+            .set_screenshot_source(Some(Arc::new(move |request| {
+                let mut parked = slot.request.lock().unwrap_or_else(|e| e.into_inner());
+                *parked = Some(request);
+                slot.wanted.store(true, Relaxed);
+            })));
+    }
+
     /// Whether the game has a screenshot request to service.
     pub fn screenshot_wanted(&self) -> bool {
         self.pending.wanted.load(Relaxed)
@@ -202,12 +216,6 @@ impl Plugin for DuckpanelPlugin {
         }
         let pending = Arc::new(Pending::default());
         if self.options.attach_screenshot {
-            let slot = pending.clone();
-            client.set_screenshot_source(Some(Arc::new(move |request| {
-                let mut parked = slot.request.lock().unwrap_or_else(|e| e.into_inner());
-                *parked = Some(request);
-                slot.wanted.store(true, Relaxed);
-            })));
             app.add_systems(Last, check_capture);
         }
         app.init_resource::<Frame>()
@@ -221,6 +229,29 @@ impl Plugin for DuckpanelPlugin {
             .add_message::<AppLifecycle>()
             .add_systems(First, start_frame)
             .add_systems(Last, end_frame);
+        #[cfg(not(feature = "screenshot"))]
+        if self.options.attach_screenshot {
+            app.world()
+                .resource::<Duckpanel>()
+                .install_screenshot_source();
+        }
+    }
+
+    #[cfg(feature = "screenshot")]
+    fn finish(&self, app: &mut App) {
+        if !self.options.attach_screenshot || app.get_sub_app(bevy_render::RenderApp).is_none() {
+            return;
+        }
+        let world = app.world_mut();
+        if world
+            .query::<&bevy_window::PrimaryWindow>()
+            .iter(world)
+            .next()
+            .is_some()
+            && let Some(dp) = world.get_resource::<Duckpanel>()
+        {
+            dp.install_screenshot_source();
+        }
     }
 }
 
