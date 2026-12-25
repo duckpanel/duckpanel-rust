@@ -7,6 +7,7 @@ const COMMANDS: &[&str] = &[
     "screen_load",
     "painted",
     "track",
+    "group",
     "identify",
     "register",
     "set_user_properties",

@@ -77,6 +77,8 @@ async function reportFailure(error: Error) {
 }
 ```
 
+Call `await dp.group("company", "acme", { plan: "pro" })` to set account properties and tag future events, or `await dp.group("company", null)` to forget the account.
+
 In `track(event, props?, ttl?)`, the lifetime accepts whole months, weeks
 and days. Use `increment(name, by?)` to supply a different amount.
 Call `await dp.reset()` on sign-out. Connect `await dp.optOut()` and

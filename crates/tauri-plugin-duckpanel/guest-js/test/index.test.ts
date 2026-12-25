@@ -29,6 +29,8 @@ test("forwards command arguments and returns the IPC answers", async () => {
   const ttl = { weeks: 1 };
   await sdk.track("opened", props, ttl);
   await sdk.identify("u");
+  await sdk.group("company", "acme", { plan: "pro" });
+  await sdk.group("team", null);
   await sdk.register(props);
   await sdk.setUserProperties(props);
   await sdk.setOnce(props);
@@ -41,6 +43,8 @@ test("forwards command arguments and returns the IPC answers", async () => {
   expect(calls).toEqual([
     ["plugin:duckpanel|track", { event: "opened", props, ttl }],
     ["plugin:duckpanel|identify", { userId: "u" }],
+    ["plugin:duckpanel|group", { type: "company", groupId: "acme", props: { plan: "pro" } }],
+    ["plugin:duckpanel|group", { type: "team", groupId: null }],
     ["plugin:duckpanel|register", { props }],
     ["plugin:duckpanel|set_user_properties", { props }],
     ["plugin:duckpanel|set_once", { props }],

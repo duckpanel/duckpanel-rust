@@ -27,6 +27,12 @@ pub fn track(client: State<'_, Client>, request: tauri::ipc::Request<'_>) {
     );
 }
 #[tauri::command]
+pub fn group(client: State<'_, Client>, request: tauri::ipc::Request<'_>) {
+    let a = args(&request);
+    let kind = a["type"].as_str().unwrap_or_default();
+    client.group_value(kind, &a["groupId"], a.get("props"));
+}
+#[tauri::command]
 pub fn identify(client: State<'_, Client>, request: tauri::ipc::Request<'_>) {
     client.identify(args(&request)["userId"].as_str().unwrap_or_default());
 }

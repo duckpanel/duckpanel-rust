@@ -43,6 +43,7 @@ pub fn init<R: Runtime>(key: &str, mut options: duckpanel::Options) -> TauriPlug
             commands::route_name,
             commands::screen_load,
             commands::track,
+            commands::group,
             commands::identify,
             commands::register,
             commands::set_user_properties,

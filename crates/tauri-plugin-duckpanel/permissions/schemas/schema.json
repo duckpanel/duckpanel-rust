@@ -319,6 +319,18 @@
           "markdownDescription": "Denies the flush command without any pre-configured scope."
         },
         {
+          "description": "Enables the group command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-group",
+          "markdownDescription": "Enables the group command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the group command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-group",
+          "markdownDescription": "Denies the group command without any pre-configured scope."
+        },
+        {
           "description": "Enables the has_opted_out command without any pre-configured scope.",
           "type": "string",
           "const": "allow-has-opted-out",
@@ -523,10 +535,10 @@
           "markdownDescription": "Denies the track command without any pre-configured scope."
         },
         {
-          "description": "Allows all Duckpanel commands.\n#### This default permission set includes:\n\n- `allow-time`\n- `allow-time-end`\n- `allow-screen`\n- `allow-route`\n- `allow-route-name`\n- `allow-screen-load`\n- `allow-painted`\n- `allow-track`\n- `allow-identify`\n- `allow-register`\n- `allow-set-user-properties`\n- `allow-set-once`\n- `allow-increment`\n- `allow-reset`\n- `allow-opt-in`\n- `allow-opt-out`\n- `allow-has-opted-out`\n- `allow-flush`\n- `allow-capture-error`",
+          "description": "Allows all Duckpanel commands.\n#### This default permission set includes:\n\n- `allow-time`\n- `allow-time-end`\n- `allow-screen`\n- `allow-route`\n- `allow-route-name`\n- `allow-screen-load`\n- `allow-painted`\n- `allow-track`\n- `allow-group`\n- `allow-identify`\n- `allow-register`\n- `allow-set-user-properties`\n- `allow-set-once`\n- `allow-increment`\n- `allow-reset`\n- `allow-opt-in`\n- `allow-opt-out`\n- `allow-has-opted-out`\n- `allow-flush`\n- `allow-capture-error`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Allows all Duckpanel commands.\n#### This default permission set includes:\n\n- `allow-time`\n- `allow-time-end`\n- `allow-screen`\n- `allow-route`\n- `allow-route-name`\n- `allow-screen-load`\n- `allow-painted`\n- `allow-track`\n- `allow-identify`\n- `allow-register`\n- `allow-set-user-properties`\n- `allow-set-once`\n- `allow-increment`\n- `allow-reset`\n- `allow-opt-in`\n- `allow-opt-out`\n- `allow-has-opted-out`\n- `allow-flush`\n- `allow-capture-error`"
+          "markdownDescription": "Allows all Duckpanel commands.\n#### This default permission set includes:\n\n- `allow-time`\n- `allow-time-end`\n- `allow-screen`\n- `allow-route`\n- `allow-route-name`\n- `allow-screen-load`\n- `allow-painted`\n- `allow-track`\n- `allow-group`\n- `allow-identify`\n- `allow-register`\n- `allow-set-user-properties`\n- `allow-set-once`\n- `allow-increment`\n- `allow-reset`\n- `allow-opt-in`\n- `allow-opt-out`\n- `allow-has-opted-out`\n- `allow-flush`\n- `allow-capture-error`"
         }
       ]
     }

@@ -7,6 +7,10 @@ export function track(event: string, props?: Properties, ttl?: Ttl): Promise<voi
   return invoke("plugin:duckpanel|track", { event, props, ttl });
 }
 
+export function group(type: string, id: string | null, props?: Properties): Promise<void> {
+  return invoke("plugin:duckpanel|group", { type, groupId: id, props });
+}
+
 export function identify(userId: string): Promise<void> {
   return invoke("plugin:duckpanel|identify", { userId });
 }

@@ -201,6 +201,59 @@ fn call(
 }
 
 #[test]
+fn webview_groups() {
+    use std::sync::{Arc, mpsc};
+
+    let storage = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let (tx, warnings) = mpsc::channel();
+    let options = duckpanel::Options {
+        endpoint: "http://127.0.0.1:0".into(),
+        storage_directory: Some(storage.path().into()),
+        logger: Arc::new(move |line| tx.send(line.to_owned()).unwrap()),
+        ..Default::default()
+    };
+    let mut context = mock_context(noop_assets());
+    for command in ["screen", "track", "group"] {
+        context.runtime_authority_mut().__allow_command(
+            format!("plugin:duckpanel|{command}"),
+            tauri::utils::acl::ExecutionContext::Local,
+        );
+    }
+    let app = mock_builder()
+        .plugin(tauri_plugin_duckpanel::init("test", options))
+        .build(context)
+        .unwrap();
+    let view = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let invoke = |command, args| call(&view, command, args);
+    invoke("screen", json!({"name":"Cart"}));
+    invoke("track", json!({"event":"opened"}));
+    invoke("group", json!({"type":"team","groupId":"bad","props":[]}));
+    assert!(
+        warnings
+            .try_iter()
+            .any(|line| line == "duckpanel: group properties must be an object")
+    );
+    invoke(
+        "group",
+        json!({"type":"company","groupId":"acme","props":{"plan":"pro"}}),
+    );
+    invoke("track", json!({"event":"joined"}));
+    invoke("group", json!({"type":"company","groupId":null}));
+    invoke("track", json!({"event":"left"}));
+
+    let events = measurements(&app.state::<duckpanel::Client>(), &storage);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["props"]["$screen_name"], "Cart");
+    assert_eq!(events[0]["props"]["$session_start"], true);
+    assert_eq!(events[1]["event"], "$group_set");
+    assert_eq!(events[1]["props"]["$set"]["plan"], "pro");
+    assert_eq!(events[2]["props"]["$groups"], json!({"company":"acme"}));
+    assert!(events[3]["props"].get("$groups").is_none());
+}
+
+#[test]
 fn webview_timings_and_screens() {
     use std::sync::{
         Arc,

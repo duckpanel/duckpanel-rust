@@ -12,6 +12,7 @@ Allows all Duckpanel commands.
 - `allow-screen-load`
 - `allow-painted`
 - `allow-track`
+- `allow-group`
 - `allow-identify`
 - `allow-register`
 - `allow-set-user-properties`
@@ -81,6 +82,32 @@ Enables the flush command without any pre-configured scope.
 <td>
 
 Denies the flush command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`duckpanel:allow-group`
+
+</td>
+<td>
+
+Enables the group command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`duckpanel:deny-group`
+
+</td>
+<td>
+
+Denies the group command without any pre-configured scope.
 
 </td>
 </tr>
