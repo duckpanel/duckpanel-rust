@@ -48,6 +48,10 @@ impl Shared {
         if let Some(v) = &self.options.release {
             p.insert("$release".into(), json!(v));
         }
+        p.insert(
+            "$environment".into(),
+            json!(self.options.environment.as_deref().unwrap_or("production")),
+        );
         context(p, &s.trail)
     }
     pub(in crate::client) fn publish_native(&self, s: &State) {
@@ -148,7 +152,8 @@ impl Shared {
     }
     /// Native frames through the unhandled path: before_send, the rate
     /// limiter, the size limits and the `$modules` caps. No attachments.
-    /// `p` brings its run's release, app version and session; none is added.
+    /// `p` brings its run's release, environment, app version and session;
+    /// none is added.
     pub(in crate::client) fn native_report(
         &self,
         time: i64,
@@ -157,11 +162,9 @@ impl Shared {
         fatal: bool,
     ) -> Option<Event> {
         let o = &self.options;
-        p.insert(
-            "$environment".into(),
-            json!(o.environment.as_deref().unwrap_or("production")),
-        );
-        normalize(&mut p)?;
+        // A record saved by an older version has no environment: left out.
+        let required = p.contains_key("$environment");
+        normalize(&mut p, required)?;
         trim(&mut p);
         if let Some(hook) = &o.before_send {
             match guarded(|| hook(p)) {
@@ -172,15 +175,15 @@ impl Shared {
                 }
             }
         }
-        let key = normalize(&mut p)?;
+        let key = normalize(&mut p, required)?;
         let repeats = self.journal.lock().ok()?.limiter.admit(key, now())?;
         p.insert("$repeats".into(), json!(repeats));
         p.insert("$fatal".into(), json!(fatal));
         p.insert("$handled".into(), json!(false));
         p.insert("$mechanism".into(), json!(mechanism));
         let s = self.state.lock().ok()?;
-        // Release, app version and session come only from `p`: a report
-        // about an earlier run carries that run's or none (C-ERR-6).
+        // Release, environment, app version and session come only from `p`:
+        // a report about an earlier run carries that run's or none (C-ERR-6).
         let mut props = self.auto.clone();
         props.remove("$app_version");
         props.extend(p);
@@ -251,6 +254,10 @@ impl Shared {
         if let Some(r) = self.options.release.as_ref().filter(|r| !r.is_empty()) {
             p.insert("$release".into(), json!(r));
         }
+        p.insert(
+            "$environment".into(),
+            json!(self.options.environment.as_deref().unwrap_or("production")),
+        );
         let time = now();
         if let Some(store) = &self.store {
             let temp = store.sidecar("hang-temp");
@@ -490,7 +497,13 @@ fn parse(bytes: &[u8]) -> Option<(i64, Properties)> {
     else {
         return None;
     };
-    for key in ["$session_id", "$app_version", "$release", "$screen_name"] {
+    for key in [
+        "$session_id",
+        "$app_version",
+        "$release",
+        "$environment",
+        "$screen_name",
+    ] {
         if context[key].is_string() {
             p.insert(key.into(), context[key].clone());
         }

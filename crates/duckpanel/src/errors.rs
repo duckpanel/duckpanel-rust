@@ -93,7 +93,8 @@ pub(super) fn trim(p: &mut Properties) {
     }
 }
 
-fn normalize(p: &mut Properties) -> Option<String> {
+// A report about an earlier run may lack `$environment` (`required` false).
+fn normalize(p: &mut Properties, required: bool) -> Option<String> {
     for field in [
         "$error_type",
         "$error_message",
@@ -137,7 +138,9 @@ fn normalize(p: &mut Properties) -> Option<String> {
     }
     let kind = p.get("$error_type")?.as_str()?;
     let message = p.get("$error_message")?.as_str()?;
-    p.get("$environment")?.as_str()?;
+    if !p.get("$environment").map_or(!required, Value::is_string) {
+        return None;
+    }
     if p.get("$context").is_some_and(|c| !c.is_object()) {
         return None;
     }
@@ -489,7 +492,7 @@ fn capture_panic(shared: &Shared, info: &std::panic::PanicHookInfo<'_>) -> Optio
     {
         p.insert("$screen_name".into(), Value::String(screen));
     }
-    normalize(&mut p)?;
+    normalize(&mut p, true)?;
     trim(&mut p);
     if let Some(hook) = opts.before_send.clone() {
         // A nested panic on the panicking thread aborts before catch_unwind.
@@ -503,7 +506,7 @@ fn capture_panic(shared: &Shared, info: &std::panic::PanicHookInfo<'_>) -> Optio
             .join()
             .ok()??;
     }
-    let key = normalize(&mut p)?;
+    let key = normalize(&mut p, true)?;
     let time = now();
     let mut journal = shared.journal.try_lock().ok()?;
     if journal.identity.as_ref() != Some(&distinct_id) {
@@ -582,7 +585,7 @@ pub(super) fn build_report(
         if !context.is_empty() {
             p.insert("$context".into(), Value::Object(context));
         }
-        normalize(&mut p)?;
+        normalize(&mut p, true)?;
         trim(&mut p);
         match &opts.before_send {
             Some(hook) => hook(p),
@@ -598,7 +601,7 @@ pub(super) fn build_report(
             return None;
         }
     };
-    let Some(key) = normalize(&mut p) else {
+    let Some(key) = normalize(&mut p, true) else {
         (opts.logger)("duckpanel: invalid error report; dropped");
         return None;
     };

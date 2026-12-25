@@ -43,7 +43,7 @@ fn second() -> String {
 fn record(version: &str, overflow: u64, context: &str) -> Vec<u8> {
     (first(version, overflow, context) + &second()).into_bytes()
 }
-const CONTEXT: &str = r#"{"$screen_name":"Play","$session_id":"s1","$app_version":"2.0","$release":"r1","$trail":[{"t":1,"kind":"screen","message":"Play"}]}"#;
+const CONTEXT: &str = r#"{"$screen_name":"Play","$session_id":"s1","$app_version":"2.0","$release":"r1","$environment":"staging","$trail":[{"t":1,"kind":"screen","message":"Play"}]}"#;
 
 #[test]
 fn parses_a_record() {
@@ -60,6 +60,7 @@ fn parses_a_record() {
     assert_eq!(p["$session_id"], "s1");
     assert_eq!(p["$app_version"], "2.0");
     assert_eq!(p["$release"], "r1");
+    assert_eq!(p["$environment"], "staging");
     assert_eq!(p["$trail"][0]["message"], "Play");
     assert_eq!(
         p["$frames"],
@@ -404,6 +405,7 @@ fn new_run(server: &mut Server, file: &std::path::Path) -> Client {
     fs::remove_file(file).unwrap();
     server.options.release = Some("r-new".into());
     server.options.app_version = Some("2.0".into());
+    server.options.environment = Some("env-new".into());
     let client = held_client(server);
     client.screen("Menu");
     client.track("new", Properties::new(), None);
@@ -420,7 +422,7 @@ fn messages(p: &Properties) -> Vec<&str> {
         .map(|c| c["message"].as_str().unwrap())
         .collect()
 }
-const OLD: &str = r#"{"$screen_name":"Play","$session_id":"s1","$app_version":"1.0","$release":"r-old","$trail":[{"t":1,"kind":"custom","message":"old"}]}"#;
+const OLD: &str = r#"{"$screen_name":"Play","$session_id":"s1","$app_version":"1.0","$release":"r-old","$environment":"env-old","$trail":[{"t":1,"kind":"custom","message":"old"}]}"#;
 
 #[test]
 fn a_native_record_keeps_the_previous_runs_identity() {
@@ -432,6 +434,7 @@ fn a_native_record_keeps_the_previous_runs_identity() {
     assert_eq!(errors.len(), 1);
     let p = &errors[0];
     assert_eq!(p["$release"], "r-old");
+    assert_eq!(p["$environment"], "env-old");
     assert_eq!(p["$app_version"], "1.0");
     assert_eq!(p["$session_id"], "s1");
     assert_eq!(p["$screen_name"], "Play");
@@ -447,7 +450,13 @@ fn a_native_record_without_context_leaves_identity_out() {
     let errors = hang_errors(&client);
     assert_eq!(errors.len(), 1);
     let p = &errors[0];
-    for key in ["$release", "$app_version", "$session_id", "$screen_name"] {
+    for key in [
+        "$release",
+        "$environment",
+        "$app_version",
+        "$session_id",
+        "$screen_name",
+    ] {
         assert!(!p.contains_key(key), "{key} filled from the new run");
     }
     assert_eq!(p["$trail"], json!([]));
@@ -460,6 +469,7 @@ fn old_hang(server: &mut Server) -> (PathBuf, String) {
     server.options.capture_errors = true;
     server.options.release = Some("r-old".into());
     server.options.app_version = Some("1.0".into());
+    server.options.environment = Some("env-old".into());
     let client = server.client();
     client.screen("Play");
     client.track("old", Properties::new(), None);
@@ -476,13 +486,20 @@ fn old_hang(server: &mut Server) -> (PathBuf, String) {
 fn a_saved_hang_keeps_the_previous_runs_identity() {
     let mut server = Server::new();
     let (path, session) = old_hang(&mut server);
+    let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let client = new_run(&mut server, &path);
     assert_ne!(client.shared().state.lock().unwrap().session.id, session);
+    let times: Vec<_> = (client.shared().state.lock().unwrap().queue.pending.iter())
+        .filter(|e| e.event == "$error")
+        .map(|e| e.time)
+        .collect();
+    assert_eq!(times, [saved["time"].as_i64().unwrap()]);
     let errors = hang_errors(&client);
     assert_eq!(errors.len(), 1);
     let p = &errors[0];
     assert_eq!(p["$error_type"], "Hang");
     assert_eq!(p["$release"], "r-old");
+    assert_eq!(p["$environment"], "env-old");
     assert_eq!(p["$app_version"], "1.0");
     assert_eq!(p["$session_id"], json!(session));
     assert_eq!(p["$screen_name"], "Play");
@@ -494,19 +511,21 @@ fn a_saved_hang_keeps_the_previous_runs_identity() {
 }
 
 #[test]
-fn a_saved_hang_without_release_leaves_it_out() {
+fn a_saved_hang_from_an_older_version_leaves_identity_out() {
     let mut server = Server::new();
     let (path, _) = old_hang(&mut server);
     let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let props = saved["props"].as_object_mut().unwrap();
     props.remove("$release");
     props.remove("$app_version");
+    props.remove("$environment");
     fs::write(&path, saved.to_string()).unwrap();
     let client = new_run(&mut server, &path);
     let errors = hang_errors(&client);
     assert_eq!(errors.len(), 1);
     assert!(!errors[0].contains_key("$release"));
     assert!(!errors[0].contains_key("$app_version"));
+    assert!(!errors[0].contains_key("$environment"));
 }
 
 #[test]

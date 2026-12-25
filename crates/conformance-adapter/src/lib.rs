@@ -129,7 +129,8 @@ pub fn run(mode: Mode) -> io::Result<()> {
         "logs",
     ];
     if CRASH.is_some() {
-        capabilities.push("native_frames");
+        // Panics, native crashes and saved hangs all keep their run's values.
+        capabilities.extend(["native_frames", "previous_run"]);
     }
     let bevy = mode == Mode::Bevy;
     if bevy {

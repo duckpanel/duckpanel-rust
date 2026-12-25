@@ -9,6 +9,7 @@
 - On supported macOS and Linux targets, debugger breaks no longer count as hangs. The SDK skips hang measurements and errors under a debugger.
 - Linux arm64: native crash and hang stacks no longer lose frames that return through pointer-authenticated code (for example glibc callbacks).
 - Crash and hang reports sent on the next launch now carry the release, app version and session of the run that crashed or hung, never the new run's. A value that run did not save is left out.
+- Crash and hang reports sent on the next launch now carry the `$environment` of the run that crashed or hung instead of the new run's. Records saved by older versions send none.
 - Adding these fields breaks `Options` literals that list every field. Add both fields or use `..Default::default()`.
 
 - Opt into error attachments with `attach_logs`, `attach_screenshot` and `attach_on`. Review them with `before_attachment`. Uploads require server approval. Panic logs are saved to disk for the next launch.

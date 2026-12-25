@@ -157,6 +157,8 @@ mod cases {
         };
         o.capture_errors = matches!(case, "caught" | "panic" | "hook" | "veto" | "double");
         match case {
+            // The next launch uses the default, "production".
+            "segv" => o.environment = Some("crashed".into()),
             "hook" => o.before_send = Some(Arc::new(|_| panic!("before_send"))),
             "veto" => o.before_send = Some(Arc::new(|_| None)),
             _ => {}
@@ -449,6 +451,7 @@ mod cases {
 
     fn check_segv(p: &Value) {
         assert_eq!(p["$screen_name"], "Play");
+        assert_eq!(p["$environment"], "crashed");
         let trail = p["$trail"].as_array().unwrap();
         assert!(trail.iter().any(|c| c["message"] == "Play"));
         assert!(trail.iter().any(|c| c["message"] == "jump"));

@@ -957,11 +957,13 @@ mod hang_errors {
         let c = client(&p, |o| {
             o.release = Some("r1".into());
             o.app_version = Some("1.0".into());
+            o.environment = Some("staging".into());
         });
         c.hang_stack(stack(), c.hang_epoch());
         c.record_hang(2500.);
         let e = &errors(&c)[0].props;
         assert_eq!(e["$release"], "r1");
+        assert_eq!(e["$environment"], "staging");
         assert_eq!(e["$app_version"], "1.0");
         assert_eq!(
             e["$session_id"],
