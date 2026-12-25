@@ -221,6 +221,13 @@ impl Session {
             props.insert("$session_start".into(), true.into());
         }
     }
+    fn set_mark_for(&mut self, event: &Event, marked: bool) {
+        if event.props.get("$session_start") == Some(&Value::Bool(true))
+            && event.props.get("$session_id").and_then(Value::as_str) == Some(&self.id)
+        {
+            self.marked = marked;
+        }
+    }
     /// True when the session was renewed.
     fn touch(&mut self, time: i64) -> bool {
         let renew = time.saturating_sub(self.last) > 30 * 60 * 1000;
@@ -857,7 +864,9 @@ impl Client {
                 s.trail.clear();
                 s.trail_epoch = s.trail_epoch.wrapping_add(1);
                 if out {
-                    s.waiting = None;
+                    if let Some(waiting) = s.waiting.take() {
+                        s.session.set_mark_for(&waiting.event, false);
+                    }
                     shared.clear_attachments();
                     s.timers.clear();
                     s.queue.clear_work();
@@ -1120,19 +1129,25 @@ impl Shared {
             }
         }
         self.options.add_release_props(&mut props);
-        if !summary {
-            #[cfg(duckpanel_native)]
-            if state.session.touch(time) {
-                self.publish_native(state);
-            }
-            #[cfg(not(duckpanel_native))]
-            state.session.touch(time);
-            props.insert("$session_id".into(), state.session.id.clone().into());
-            state.session.add_mark(&mut props);
-        }
+        let session = (!summary).then(|| {
+            let mut session = state.session.clone();
+            session.touch(time);
+            props.insert("$session_id".into(), session.id.clone().into());
+            session.add_mark(&mut props);
+            session
+        });
         props.extend(caller);
         props.extend(fields);
         crate::validation::validate_event(event, &props)?;
+        if let Some(session) = session {
+            #[cfg(duckpanel_native)]
+            let renewed = session.id != state.session.id;
+            state.session = session;
+            #[cfg(duckpanel_native)]
+            if renewed {
+                self.publish_native(state);
+            }
+        }
         self.deliver_event(state, event, props, None, time)
     }
 
@@ -1182,11 +1197,7 @@ impl Shared {
                 state.snapshot_deadline = None;
             }
         }
-        if event.props.get("$session_start") == Some(&Value::Bool(true))
-            && event.props.get("$session_id").and_then(Value::as_str) == Some(&state.session.id)
-        {
-            state.session.marked = true;
-        }
+        state.session.set_mark_for(&event, true);
         state.queue.pending.push_back(event);
         shared.resolve(&state.queue.limit(opts.max_queued_events), None);
         state

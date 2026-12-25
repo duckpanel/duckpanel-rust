@@ -310,11 +310,14 @@ impl Client {
         };
 
         if opts.attach_screenshot {
+            // Screenshot review can re-enter the client before the request is parked.
+            state.session.set_mark_for(&event, true);
             let attachment_epoch = shared.log_epoch.load(Ordering::Acquire);
             drop(state);
             let candidate = shared.picture_source(&event.props);
             state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.opted_out || shared.log_epoch.load(Ordering::Acquire) != attachment_epoch {
+                state.session.set_mark_for(&event, false);
                 return;
             }
             if let Some((source, ms)) =

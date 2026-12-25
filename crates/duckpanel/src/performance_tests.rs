@@ -956,6 +956,20 @@ mod hang_errors {
     }
 
     #[test]
+    fn session_mark_taken_by_live_hang_error() {
+        let c = client(&Probe::default(), |_| {});
+        // Suppress the separate $hang measurement via its spacing limit.
+        c.shared().perf.lock().unwrap().last_hang = Some(0.);
+        c.hang_stack(stack(), c.hang_epoch());
+        c.record_hang(2500.);
+        c.track("next", Properties::new(), None);
+        let events = pending(&c);
+        assert_eq!(events[0].event, "$error");
+        assert_eq!(events[0].props["$session_start"], true);
+        assert!(!events[1].props.contains_key("$session_start"));
+    }
+
+    #[test]
     fn a_live_hang_keeps_this_runs_identity() {
         let p = Probe::default();
         let c = client(&p, |o| {
@@ -1219,4 +1233,46 @@ fn session_mark_counts_toward_error_size() {
     assert!(pending(&c).is_empty());
     c.track("next", Properties::new(), None);
     assert_eq!(pending(&c)[0].props["$session_start"], true);
+}
+
+#[test]
+fn session_mark_after_refused_track_or_timing() {
+    for timing in [false, true] {
+        let p = Probe::default();
+        let c = p.client();
+        c.track("first", Properties::new(), None);
+        let (id, last) = {
+            let mut s = c.shared().state.lock().unwrap();
+            s.session.last -= 31 * 60 * 1000;
+            (s.session.id.clone(), s.session.last)
+        };
+        let full = (0..255).map(|i| (i.to_string(), 1.into())).collect();
+        if timing {
+            c.time("full");
+            c.time_end("full", full);
+        } else {
+            c.track("full", full, None);
+        }
+        p.warnings(1);
+        let session = c.shared().state.lock().unwrap().session.clone();
+        assert_eq!(session.id, id);
+        assert_eq!(session.last, last);
+        c.track("next", Properties::new(), None);
+        let events = pending(&c);
+        assert_eq!(events.len(), 2);
+        assert_ne!(events[1].props["$session_id"], id);
+        assert_eq!(events[1].props["$session_start"], true);
+    }
+}
+
+#[test]
+fn session_mark_taken_by_first_timing() {
+    let c = Probe::default().client();
+    c.time("first");
+    c.time_end("first", Properties::new());
+    c.track("next", Properties::new(), None);
+    let events = pending(&c);
+    assert_eq!(events[0].event, "$timing");
+    assert_eq!(events[0].props["$session_start"], true);
+    assert!(!events[1].props.contains_key("$session_start"));
 }

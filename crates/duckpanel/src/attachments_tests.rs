@@ -1277,6 +1277,10 @@ fn screenshot_opt_out_waiting() {
     r.complete(image());
     assert_eq!(c.shared().state.lock().unwrap().queue.len(), 0);
     assert!(c.shared().held.lock().unwrap().is_empty());
+    c.opt_in();
+    c.track("after", Properties::new(), None);
+    let events = c.shared().state.lock().unwrap().queue.pending.clone();
+    assert_eq!(events[0].props["$session_start"], true);
 }
 #[test]
 fn screenshot_panicking_source() {
@@ -1570,4 +1574,31 @@ fn screenshot_rejects_direct_oversize_or_empty() {
         absent(&report(&c, false, "size"));
         assert!(c.shared().held.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn session_mark_reserved_while_waiting_for_screenshot() {
+    let target = Arc::new(std::sync::OnceLock::<Weak<Handle>>::new());
+    let weak = target.clone();
+    let c = client(Options {
+        before_attachment: Some(Arc::new(move |_| {
+            Client(weak.get().unwrap().upgrade().unwrap()).track("review", Properties::new(), None);
+            true
+        })),
+        ..shots()
+    });
+    target.set(Arc::downgrade(&c.0)).unwrap();
+    c.hold_worker(true);
+    let request = waiting(&c);
+    c.track("during", Properties::new(), None);
+    request.complete(image());
+    let events = c.shared().state.lock().unwrap().queue.pending.clone();
+    c.hold_worker(false);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].event, "review");
+    assert_eq!(events[1].event, "during");
+    assert!(!events[0].props.contains_key("$session_start"));
+    assert!(!events[1].props.contains_key("$session_start"));
+    assert_eq!(events[2].event, "$error");
+    assert_eq!(events[2].props["$session_start"], true);
 }
