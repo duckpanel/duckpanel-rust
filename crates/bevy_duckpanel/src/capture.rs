@@ -8,6 +8,7 @@ use bevy_render::{
 #[derive(Resource)]
 struct Capture {
     flight: Option<(Entity, Entity)>,
+    undrawn_warned: Arc<AtomicBool>,
     warned: Vec<&'static str>,
     logger: Arc<dyn Fn(&str) + Send + Sync>,
 }
@@ -25,6 +26,7 @@ impl Capture {
 pub(super) fn install(app: &mut App, options: &Options) {
     app.insert_resource(Capture {
         flight: None,
+        undrawn_warned: Arc::default(),
         warned: vec![],
         logger: options.logger.clone(),
     })
@@ -101,7 +103,25 @@ fn capture(
             }))
             .unwrap_or(Err("capture failed"))
             {
-                Ok((data, bgra)) => Duckpanel::encode(request, data, size.0, size.1, regions, bgra),
+                Ok((data, bgra)) => {
+                    let warned = state.undrawn_warned.clone();
+                    let logger = state.logger.clone();
+                    Duckpanel::encode(request, data, size.0, size.1, regions, move |rgba| {
+                        let pixels = rgba.as_chunks_mut::<4>().0;
+                        if pixels.iter().all(|pixel| pixel[3] == 0) {
+                            if !warned.swap(true, Relaxed) {
+                                logger("duckpanel: screenshot skipped: window was not drawn");
+                            }
+                            return false;
+                        }
+                        if bgra {
+                            for pixel in pixels {
+                                pixel.swap(0, 2);
+                            }
+                        }
+                        true
+                    });
+                }
                 Err(reason) => {
                     request.complete(None);
                     state.warn(reason);

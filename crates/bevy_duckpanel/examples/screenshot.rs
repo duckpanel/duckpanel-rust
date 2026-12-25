@@ -54,25 +54,20 @@ fn serve(listener: TcpListener, tx: mpsc::Sender<Vec<u8>>) {
         let mut bytes = vec![0; length];
         reader.read_exact(&mut bytes).unwrap();
         let upload = request.starts_with("PUT /v1/attachments/");
-        let body = if upload {
+        let mut body = "{}".to_owned();
+        if upload {
             std::fs::write(JPEG, &bytes).unwrap();
-            json!({})
         } else if request.starts_with("POST /v1/batch?") {
-            reply(if bytes.starts_with(&[0x1f, 0x8b]) {
+            let batch = if bytes.starts_with(&[0x1f, 0x8b]) {
                 serde_json::from_reader(flate2::read::GzDecoder::new(&bytes[..])).unwrap()
             } else {
                 serde_json::from_slice(&bytes).unwrap()
-            })
-        } else {
-            json!({})
+            };
+            body = reply(batch).to_string();
         }
-        .to_string();
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
+        let len = body.len();
+        let headers = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {len}");
+        write!(socket, "{headers}\r\n\r\n{body}").unwrap();
         if upload {
             let _ = tx.send(bytes);
         }
@@ -101,11 +96,8 @@ fn scene(mut commands: Commands) {
     let secret = panel(40, Color::srgb(1., 0.3, 0.4), "secret", true);
     let safe = panel(115, Color::srgb(0., 0.8, 0.5), "SAFE LABEL", false);
     let field = panel(190, Color::srgb(0.6, 0.4, 1.), "input", true);
-    commands.spawn((
-        secret,
-        DuckpanelMask,
-        children![Text::new("SECRET 4111 1111")],
-    ));
+    let text = Text::new("SECRET 4111 1111");
+    commands.spawn((secret, DuckpanelMask, children![text]));
     commands.spawn((safe, children![Text::new("SAFE LABEL")]));
     let mut input = EditableText::default();
     input.editor.set_text("Private input");
@@ -189,12 +181,10 @@ fn verify(bytes: &[u8], proof: &Proof) -> bool {
         .into_rgba8();
     let size = Vec2::new(image.width() as f32, image.height() as f32);
     let mut ok = proof.regions.len() == 5;
+    let mut all_black = ok;
     for &(Check(label, masked), rect) in &proof.regions {
         let min = (rect.min * size).ceil().as_uvec2() + 4;
-        let max = (rect.max * size)
-            .floor()
-            .as_uvec2()
-            .saturating_sub(UVec2::splat(4));
+        let max = ((rect.max * size).floor() - 4.).as_uvec2();
         let mut peak = 0;
         let mut sum = 0u64;
         let mut count = 0;
@@ -207,15 +197,20 @@ fn verify(bytes: &[u8], proof: &Proof) -> bool {
                 }
             }
         }
-        let pass = count > 0 && if masked { peak <= 24 } else { sum > 60 * count };
+        let black = count > 0 && peak <= 24;
+        all_black &= black;
+        let pass = if masked { black } else { sum > 60 * count };
         println!("{} {label}", if pass { "PASS" } else { "FAIL" });
         ok &= pass;
+    }
+    if all_black {
+        eprintln!("window was not drawn (screen locked or display asleep?)");
     }
     ok
 }
 
 fn finish(
-    mut proof: ResMut<Proof>,
+    proof: Res<Proof>,
     rx: NonSend<mpsc::Receiver<Vec<u8>>>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -237,11 +232,9 @@ fn finish(
         } else {
             AppExit::error()
         });
-        proof.fired = None;
     } else if proof.fired.is_some_and(|t| t.elapsed().as_secs() >= 10) {
         eprintln!(
-            "No completed screenshot proof within 10 s (request {:?}, arrival {:?}, waiting for JPEG)",
-            proof.request, proof.arrival
+            "no picture uploaded — if the screen is locked or the display asleep, macOS does not draw the window"
         );
         exit.write(AppExit::error());
     }
@@ -252,11 +245,12 @@ fn main() -> AppExit {
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || serve(listener, tx));
+    let storage = Path::new(JPEG).with_file_name(format!("proof-{}", addr.port()));
+    let wanted = |mut p: ResMut<Proof>, dp: Res<Duckpanel>| p.wanted = dp.screenshot_wanted();
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "duckpanel screenshot proof".into(),
-
                 resolution: (800, 600).into(),
                 ..default()
             }),
@@ -269,9 +263,7 @@ fn main() -> AppExit {
                 attach_screenshot: true,
                 capture_errors: true,
                 flush_at: 1,
-                storage_directory: Some(
-                    Path::new(JPEG).with_file_name(format!("proof-{}", addr.port())),
-                ),
+                storage_directory: Some(storage),
                 ..default()
             },
         })
@@ -280,13 +272,7 @@ fn main() -> AppExit {
         .init_resource::<Proof>()
         .add_systems(Startup, scene)
         .add_systems(First, |mut p: ResMut<Proof>| p.start = Some(Instant::now()))
-        .add_systems(
-            Update,
-            (fail, |mut p: ResMut<Proof>, dp: Res<Duckpanel>| {
-                p.wanted = dp.screenshot_wanted()
-            })
-                .chain(),
-        )
+        .add_systems(Update, (fail, wanted).chain())
         .add_observer(|_: On<ScreenshotCaptured>, mut p: ResMut<Proof>| {
             p.arrival = Some(p.frames.len())
         })

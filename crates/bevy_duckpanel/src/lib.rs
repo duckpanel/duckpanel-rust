@@ -112,7 +112,7 @@ impl Duckpanel {
             return;
         }
         if let Some(request) = self.take_request() {
-            Self::encode(request, rgba, width, height, regions, false);
+            Self::encode(request, rgba, width, height, regions, |_| true);
         }
     }
     fn take_request(&self) -> Option<ScreenshotRequest> {
@@ -130,7 +130,7 @@ impl Duckpanel {
         width: u32,
         height: u32,
         regions: Regions,
-        bgra: bool,
+        prepare: impl FnOnce(&mut [u8]) -> bool + Send + 'static,
     ) {
         // If thread creation fails, dropping the closure declines the request.
         struct Reply(Option<ScreenshotRequest>);
@@ -145,14 +145,12 @@ impl Duckpanel {
         let _ = std::thread::Builder::new().spawn(move || {
             if let Some(request) = reply.0.take() {
                 let mask = request.mask();
-                let shot = catch_unwind(move || {
-                    if bgra {
-                        for pixel in rgba.as_chunks_mut::<4>().0 {
-                            pixel.swap(0, 2);
-                        }
+                let shot = catch_unwind(AssertUnwindSafe(move || {
+                    if !prepare(&mut rgba) {
+                        return None;
                     }
                     encode_screenshot(&rgba, width, height, &regions, mask)
-                })
+                }))
                 .ok()
                 .flatten();
                 request.complete(shot);

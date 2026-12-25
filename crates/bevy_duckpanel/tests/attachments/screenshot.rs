@@ -10,6 +10,16 @@ fn exercise(
     count: usize,
     run: impl FnOnce(&mut App, &AtomicUsize),
 ) -> (Vec<Value>, Vec<Vec<u8>>, Vec<String>) {
+    exercise_with_receiver(render, window, mask, count, |app, clock, _| run(app, clock))
+}
+
+fn exercise_with_receiver(
+    render: bool,
+    window: bool,
+    mask: bool,
+    count: usize,
+    run: impl FnOnce(&mut App, &AtomicUsize, &mpsc::Receiver<Option<Vec<u8>>>),
+) -> (Vec<Value>, Vec<Vec<u8>>, Vec<String>) {
     let clock = Arc::new(AtomicUsize::new(0));
     let now = clock.clone();
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -54,7 +64,7 @@ fn exercise(
     app.finish();
     app.cleanup();
     app.update();
-    run(&mut app, &clock);
+    run(&mut app, &clock, &rx);
     let uploads = (0..count)
         .filter_map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap())
         .collect();
@@ -379,4 +389,41 @@ fn replaced_window_allows_retry() {
         deliver(app, frame());
     });
     assert_eq!(uploads.len(), 1);
+}
+
+#[test]
+fn undrawn_window_warns_once_and_skips_only_fully_transparent_frames() {
+    let (reports, _, messages) = exercise_with_receiver(true, true, true, 0, |app, clock, rx| {
+        for alpha in [0, 0, 1] {
+            let mut image = frame();
+            image.texture_descriptor.format = TextureFormat::Bgra8UnormSrgb;
+            let data = image.data.as_mut().unwrap();
+            data.fill(0);
+            *data.last_mut().unwrap() = alpha;
+            request(app);
+            deliver(app, image);
+            let entity = shots(app)[0];
+            app.world_mut().despawn(entity);
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(10)).unwrap().is_some(),
+                alpha != 0
+            );
+            clock.fetch_add(2000, Relaxed);
+        }
+    });
+    assert_eq!(
+        reports
+            .iter()
+            .filter(|p| p.get("$attachments").is_none())
+            .count(),
+        2
+    );
+
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|s| *s == "duckpanel: screenshot skipped: window was not drawn")
+            .count(),
+        1
+    );
 }
