@@ -148,6 +148,7 @@ impl Shared {
     }
     /// Native frames through the unhandled path: before_send, the rate
     /// limiter, the size limits and the `$modules` caps. No attachments.
+    /// `p` brings its run's release, app version and session; none is added.
     pub(in crate::client) fn native_report(
         &self,
         time: i64,
@@ -160,9 +161,6 @@ impl Shared {
             "$environment".into(),
             json!(o.environment.as_deref().unwrap_or("production")),
         );
-        if let Some(r) = &o.release {
-            p.entry("$release").or_insert(json!(r));
-        }
         normalize(&mut p)?;
         trim(&mut p);
         if let Some(hook) = &o.before_send {
@@ -181,8 +179,10 @@ impl Shared {
         p.insert("$handled".into(), json!(false));
         p.insert("$mechanism".into(), json!(mechanism));
         let s = self.state.lock().ok()?;
+        // Release, app version and session come only from `p`: a report
+        // about an earlier run carries that run's or none (C-ERR-6).
         let mut props = self.auto.clone();
-        props.insert("$session_id".into(), json!(s.session.id));
+        props.remove("$app_version");
         props.extend(p);
         trim(&mut props);
         compact(&mut props);
@@ -244,6 +244,12 @@ impl Shared {
         };
         if let Some(name) = &self.perf.lock().unwrap_or_else(|e| e.into_inner()).screen {
             p.insert("$screen_name".into(), json!(name));
+        }
+        if let Some(v) = self.auto.get("$app_version") {
+            p.insert("$app_version".into(), v.clone());
+        }
+        if let Some(r) = self.options.release.as_ref().filter(|r| !r.is_empty()) {
+            p.insert("$release".into(), json!(r));
         }
         let time = now();
         if let Some(store) = &self.store {

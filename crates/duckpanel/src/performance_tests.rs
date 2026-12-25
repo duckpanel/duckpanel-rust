@@ -952,6 +952,24 @@ mod hang_errors {
     }
 
     #[test]
+    fn a_live_hang_keeps_this_runs_identity() {
+        let p = Probe::default();
+        let c = client(&p, |o| {
+            o.release = Some("r1".into());
+            o.app_version = Some("1.0".into());
+        });
+        c.hang_stack(stack(), c.hang_epoch());
+        c.record_hang(2500.);
+        let e = &errors(&c)[0].props;
+        assert_eq!(e["$release"], "r1");
+        assert_eq!(e["$app_version"], "1.0");
+        assert_eq!(
+            e["$session_id"],
+            json!(c.shared().state.lock().unwrap().session.id)
+        );
+    }
+
+    #[test]
     fn a_stack_sampled_after_its_hang_ended_is_dropped() {
         let p = Probe::default();
         let c = client(&p, |_| {});

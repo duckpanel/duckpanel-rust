@@ -354,10 +354,14 @@ fn hang_then_panic_child() {
             endpoint: "http://127.0.0.1:0".into(),
             storage_directory: Some(dir.into()),
             capture_errors: true,
+            release: Some("r-old".into()),
+            app_version: Some("1.0".into()),
             ..Default::default()
         },
     )
     .unwrap();
+    client.screen("Play");
+    client.track("old", Properties::new(), None);
     client.hang_stack(
         native::NativeStack::for_test(vec![hang_then_panic_child as *const () as u64]),
         client.hang_epoch(),
@@ -389,4 +393,154 @@ fn a_journalled_panic_deletes_the_saved_hang() {
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0]["$error_type"], "panic");
     assert_eq!(errors[0]["$fatal"], true);
+}
+
+// C-ERR-6: a report about an earlier run carries that run's identity. The
+// new run uses `r-new`/`2.0`, shows `Menu` and adds a crumb before recovery:
+// the file is moved aside at launch, put back after the crumb, then
+// recovered again.
+fn new_run(server: &mut Server, file: &std::path::Path) -> Client {
+    let saved = fs::read(file).unwrap();
+    fs::remove_file(file).unwrap();
+    server.options.release = Some("r-new".into());
+    server.options.app_version = Some("2.0".into());
+    let client = held_client(server);
+    client.screen("Menu");
+    client.track("new", Properties::new(), None);
+    fs::write(file, saved).unwrap();
+    client.shared().recover_native();
+    assert!(!file.exists());
+    client
+}
+fn messages(p: &Properties) -> Vec<&str> {
+    p["$trail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["message"].as_str().unwrap())
+        .collect()
+}
+const OLD: &str = r#"{"$screen_name":"Play","$session_id":"s1","$app_version":"1.0","$release":"r-old","$trail":[{"t":1,"kind":"custom","message":"old"}]}"#;
+
+#[test]
+fn a_native_record_keeps_the_previous_runs_identity() {
+    let mut server = Server::new();
+    let path = store_path(&server);
+    fs::write(&path, record("1", 0, OLD)).unwrap();
+    let client = new_run(&mut server, &path);
+    let errors = hang_errors(&client);
+    assert_eq!(errors.len(), 1);
+    let p = &errors[0];
+    assert_eq!(p["$release"], "r-old");
+    assert_eq!(p["$app_version"], "1.0");
+    assert_eq!(p["$session_id"], "s1");
+    assert_eq!(p["$screen_name"], "Play");
+    assert_eq!(messages(p), ["old"]);
+}
+
+#[test]
+fn a_native_record_without_context_leaves_identity_out() {
+    let mut server = Server::new();
+    let path = store_path(&server);
+    fs::write(&path, record("1", 0, "{}")).unwrap();
+    let client = new_run(&mut server, &path);
+    let errors = hang_errors(&client);
+    assert_eq!(errors.len(), 1);
+    let p = &errors[0];
+    for key in ["$release", "$app_version", "$session_id", "$screen_name"] {
+        assert!(!p.contains_key(key), "{key} filled from the new run");
+    }
+    assert_eq!(p["$trail"], json!([]));
+    assert_eq!(p["$platform"], std::env::consts::OS);
+}
+
+// A hang saved by a run with `r-old`/`1.0`, screen `Play` and crumb `old`.
+fn old_hang(server: &mut Server) -> (PathBuf, String) {
+    server.options.endpoint = "http://127.0.0.1:0".into();
+    server.options.capture_errors = true;
+    server.options.release = Some("r-old".into());
+    server.options.app_version = Some("1.0".into());
+    let client = server.client();
+    client.screen("Play");
+    client.track("old", Properties::new(), None);
+    let session = client.shared().state.lock().unwrap().session.id.clone();
+    client.hang_stack(
+        native::NativeStack::for_test(vec![old_hang as *const () as u64; 2]),
+        client.hang_epoch(),
+    );
+    drop(client);
+    (store_path(server).with_extension("hang"), session)
+}
+
+#[test]
+fn a_saved_hang_keeps_the_previous_runs_identity() {
+    let mut server = Server::new();
+    let (path, session) = old_hang(&mut server);
+    let client = new_run(&mut server, &path);
+    assert_ne!(client.shared().state.lock().unwrap().session.id, session);
+    let errors = hang_errors(&client);
+    assert_eq!(errors.len(), 1);
+    let p = &errors[0];
+    assert_eq!(p["$error_type"], "Hang");
+    assert_eq!(p["$release"], "r-old");
+    assert_eq!(p["$app_version"], "1.0");
+    assert_eq!(p["$session_id"], json!(session));
+    assert_eq!(p["$screen_name"], "Play");
+    let trail = messages(p);
+    assert!(
+        trail.contains(&"old") && !trail.contains(&"new"),
+        "{trail:?}"
+    );
+}
+
+#[test]
+fn a_saved_hang_without_release_leaves_it_out() {
+    let mut server = Server::new();
+    let (path, _) = old_hang(&mut server);
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let props = saved["props"].as_object_mut().unwrap();
+    props.remove("$release");
+    props.remove("$app_version");
+    fs::write(&path, saved.to_string()).unwrap();
+    let client = new_run(&mut server, &path);
+    let errors = hang_errors(&client);
+    assert_eq!(errors.len(), 1);
+    assert!(!errors[0].contains_key("$release"));
+    assert!(!errors[0].contains_key("$app_version"));
+}
+
+#[test]
+fn a_journalled_panic_keeps_the_previous_runs_identity() {
+    let mut server = Server::new();
+    server.options.endpoint = "http://127.0.0.1:0".into();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "client::errors::recovery::tests::hang_then_panic_child",
+        ])
+        .env(
+            PANIC_CHILD,
+            server.options.storage_directory.as_ref().unwrap(),
+        )
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(42));
+    server.options.release = Some("r-new".into());
+    server.options.app_version = Some("2.0".into());
+    // The journal loads inside `Client::new`: no crumb can come first.
+    let client = held_client(&server);
+    client.screen("Menu");
+    client.track("new", Properties::new(), None);
+    let errors = hang_errors(&client);
+    assert_eq!(errors.len(), 1);
+    let p = &errors[0];
+    assert_eq!(p["$error_type"], "panic");
+    assert_eq!(p["$release"], "r-old");
+    assert_eq!(p["$app_version"], "1.0");
+    assert_eq!(p["$screen_name"], "Play");
+    assert_ne!(
+        p["$session_id"],
+        json!(client.shared().state.lock().unwrap().session.id)
+    );
+    assert_eq!(messages(p), ["Play", "old"]);
 }
