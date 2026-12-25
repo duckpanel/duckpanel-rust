@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added the optional `screenshot` feature to capture the primary window automatically. By default, the plugin blacks out `DuckpanelMask` entities and Bevy text inputs. It skips the picture if it cannot safely apply the masks.
+- Skip fully transparent frames and warn once when the window was not drawn.
+- Added `bevy` as a dev-dependency for the windowed example only.
+
 - Added `Options::native_crashes` for native crash reports on the next launch. With `capture_errors` on, `None` becomes `Some(true)`. Explicit values are preserved.
 - Added `Options::hang_error` (default 2 s, zero disables it). The plugin reports long hangs with a stack, non-fatal on recovery or fatal on the next launch if the app dies.
 - On supported macOS and Linux targets, debugger breaks no longer count as hangs. The SDK skips hang measurements and errors under a debugger.

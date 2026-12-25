@@ -90,54 +90,97 @@ See [Readable native crashes](../../README.md#readable-native-crashes).
 
 ## Screenshots
 
-Set `attach_screenshot: true`. The plugin has no renderer dependency and takes
-no pictures. When `screenshot_wanted()` returns true, capture a frame in your
-game and call `supply_screenshot(rgba, width, height, regions)`.
+For automatic capture in Bevy 0.20, turn on all three switches before a
+picture can leave the game.
 
-Pass `Regions::mask(rects, computed_for)` or explicitly choose
-`Regions::none_needed()` when nothing needs hiding. Only the rectangles you
-supply are hidden. With `mask` on (the default), an empty mask list, a region
-outside the frame or a frame size different from `computed_for` drops the
-screenshot. Add `DuckpanelNoCapture` to any entity to block screenshots while
-the component is present. Use [`no_screenshot_on`](../../README.md#error-attachments)
-to exclude screens by name.
+1. Enable the `screenshot` feature in Cargo.toml (off by default).
+2. Set `attach_screenshot: true` in `Options` (off by default).
+3. Enable screenshots for your project on the server.
 
-Register `capture` in `Update`. This example assumes one stationary, unscaled
-UI node marked `Private` at the primary window's top left. Keep the layout
-fixed through capture. For other layouts, compute each region in physical
-pixels from the frame's top left.
-
-Not compiled or run by this crate's tests (it needs `bevy_render`, which this crate does not depend on).
-
-```rust,ignore
-use bevy::{prelude::*, render::view::screenshot::{Screenshot, ScreenshotCaptured},
-           window::PrimaryWindow};
-use bevy_duckpanel::{Duckpanel, Rect, Regions};
-
-#[derive(Component)]
-struct Private;
-
-fn capture(mut commands: Commands, dp: Res<Duckpanel>,
-           window: Single<&Window, With<PrimaryWindow>>,
-           node: Single<&ComputedNode, With<Private>>,
-           pending: Query<(), With<Screenshot>>) {
-    if !dp.screenshot_wanted() || !pending.is_empty() { return; }
-    let frame = (window.physical_width(), window.physical_height());
-    let size = node.size().ceil().as_uvec2();
-    let rect = Rect { x: 0, y: 0, width: size.x, height: size.y };
-    commands.spawn(Screenshot::primary_window()).observe(
-        move |shot: On<ScreenshotCaptured>, dp: Res<Duckpanel>| {
-            let Ok(image) = shot.image.clone().try_into_dynamic() else { return };
-            let rgba = image.to_rgba8();
-            let (w, h) = rgba.dimensions();
-            dp.supply_screenshot(rgba.into_raw(), w, h, Regions::mask([rect], frame));
-        },
-    );
-}
+```toml
+bevy_duckpanel = { version = "0.1", features = ["screenshot"] }
 ```
 
-The SDK encodes JPEGs up to 1,280 pixels on the longest side. Busy frames
-over 300 KiB are dropped if one lower-quality retry still exceeds the limit.
+The plugin uses Bevy's screenshot API to capture the primary window for
+unhandled, non-native errors. Set `attach_on: AttachOn::All` to include handled
+errors too. Panics, native crashes and hangs never get a screenshot.
+
+### What to mask
+
+With `mask` on (the default), the plugin blacks out only Bevy text inputs
+(`EditableText`) and entities you mark with `DuckpanelMask`. Mark UI nodes or
+world entities with bounds, such as sprites, meshes and 2D text.
+
+Add these lines to a system with `mut commands: Commands` and the Bevy prelude
+in scope. The snippet needs that system context, so doctests skip it.
+
+```rust,ignore
+use bevy_duckpanel::DuckpanelMask;
+commands.spawn((Node::default(), DuckpanelMask));
+commands.spawn((Sprite::default(), DuckpanelMask));
+```
+
+**Everything else goes through as drawn**, including unmarked HUD text,
+images and world text. The picture still goes out if nothing marked is on
+screen. With `mask: false`, even text inputs and marked entities stay visible.
+
+Masks cannot protect secrets shown through a camera that renders to a texture,
+such as a minimap or an in-game monitor. Screen-space shaders can move pixels
+outside a mask. Capture does not cover secondary windows or OS overlays.
+
+Add `DuckpanelNoCapture` to any entity to block capture while it exists.
+Use `no_screenshot_on` to exclude screens or `before_attachment` to veto an
+upload. JPEGs are limited to 1,280 pixels on the longest side and 300 KiB.
+See [Error attachments](../../README.md#error-attachments).
+
+### When the plugin skips a picture
+
+The plugin sends the report without a picture and logs a one-time warning
+(`duckpanel: screenshot skipped: <reason>`) in these cases.
+
+- With masking on, a marked entity has neither a UI node nor bounds, or its
+  bounds cross a camera's near plane.
+- A UI camera used for masking targets something other than the primary window.
+  A camera used for masking has a custom viewport or differs in size from the window.
+- The frame size changed after the plugin calculated the mask regions.
+- The frame is neither 8-bit RGBA nor 8-bit BGRA, or its byte count is wrong.
+- The primary window is gone, an entity has `DuckpanelNoCapture`, or another
+  capture is still in progress.
+- Every pixel is fully transparent. The plugin treats this as an undrawn window.
+  This can happen on macOS when the screen locks or the display sleeps.
+  An empty transparent window counts too.
+- The plugin's capture code panics.
+
+Without a window or renderer, headless apps get no pictures and a one-time
+`screenshots are not available here` warning.
+
+If a minimised or occluded window stops rendering, the SDK sends the report
+after one second without a picture. Further captures stay blocked until the
+window draws again.
+
+Only macOS (Metal) has been verified. Windows, Linux, mobile and web are
+unproven. The undrawn-window check may behave differently there.
+
+### Frame cost
+
+Normal frames add one flag check and no allocations. On request, the plugin
+walks marked entities, text inputs and cameras, then spawns one entity.
+When the frame arrives, the plugin moves its bytes without copying them.
+A helper thread reorders colour channels, applies masks, scales the image
+and encodes the JPEG. It also logs the undrawn-window warning. Your logger
+must be `Send + Sync`, as `Options` already requires.
+
+### Try it
+
+The [windowed example](examples/screenshot.rs) triggers a system error and
+checks the masked and visible areas in the uploaded JPEG.
+
+```sh
+cargo run -p bevy_duckpanel --example screenshot --features screenshot
+```
+
+Without the feature, your game can still check `screenshot_wanted()` and
+pass its own frame and mask regions to `supply_screenshot()`.
 
 JPEG encoding is based in part on the work of the Independent JPEG Group.
 

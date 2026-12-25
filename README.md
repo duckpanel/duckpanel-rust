@@ -320,8 +320,9 @@ next start. Panic reports never include screenshots.
 
 ### Screenshots
 
-The core never takes a picture. An integration supplies the image, as in the
-[Bevy example](crates/bevy_duckpanel/README.md#screenshots). Leave `mask` on
+The core relies on integrations for pictures. With the `screenshot` feature,
+[Bevy](crates/bevy_duckpanel/README.md#screenshots) captures the primary window
+automatically. Leave `mask` on
 (the default) to black out supplied regions. Set `no_screenshot_on` to screen
 names or patterns. Matching covers the whole name, respects case and treats
 `*` as a wildcard. A non-empty list also blocks screenshots on unknown screens.
@@ -406,8 +407,8 @@ Focus loss starts a background save and flush. On quit, the plugin waits up to t
 ## Conformance
 
 The Rust SDK meets Duckpanel contract 1.3. The core adapter declares `logs`
-and runs the log scenarios through the real panic hook. Screenshot scenarios
-are skipped because the core takes no pictures.
+and runs the log scenarios through the real panic hook. Only the core adapter skips the screenshot scenarios.
 
-- [Device report](docs/conformance/contract-1.3.txt) — 60 PASS, 17 SKIP, 0 FAIL. The headless core lacks device metadata (C-PLAT-1) and access to the app version (C-PLAT-5). Shell callbacks need native tests (C-PLAT-8), and native apps have no page lifecycle (C-PLAT-9). The core does not declare capabilities for native frames (C-NAT-4), app start (C-PERF-1), frames (C-PERF-3), network (C-PERF-4), hangs (C-HANG-1), exit reasons (C-HANG-2) or screenshots (C-ATT-1 through C-ATT-7).
+- [Device report](docs/conformance/contract-1.3.txt) — 64 PASS, 13 SKIP, 0 FAIL. Skipped rules include C-PLAT-1, C-PLAT-5, C-PLAT-8, C-PLAT-9, C-PERF-1, C-PERF-3, C-PERF-4, C-HANG-1, C-HANG-2, C-ATT-2, C-ATT-3, C-ATT-5 and C-ATT-7.
+- [Bevy device report](docs/conformance/contract-1.3-bevy.txt) — 68 PASS, 9 SKIP, 0 FAIL. The adapter runs the plugin in a headless Bevy app with real unhandled system errors and a test image source, so the suite checks attachment rules while the [windowed example](crates/bevy_duckpanel/examples/screenshot.rs) verifies capture. Skipped rules include C-PLAT-1, C-PLAT-5, C-PLAT-8, C-PLAT-9, C-PERF-1, C-PERF-3, C-PERF-4, C-HANG-1 and C-HANG-2.
 - [Server report](docs/conformance/contract-1.3-server.txt) — 46 PASS, 1 SKIP, 0 FAIL. The suite automatically skips C-SRV-8 because Rust lacks `per_request`. The server adapter's hello declares `"capabilities":["server","context","instances","exceptions","await_flush","gzip"],"skips":{}`.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added a headless Bevy conformance adapter and its [contract 1.3 device report](docs/conformance/contract-1.3-bevy.txt).
+
 - Added `Options::native_crashes` for native crash reports on the next launch. The core defaults to `None` and requires `Some(true)`. Server clients never install a signal handler. Bevy and Tauri enable capture by default with `capture_errors`.
 - Added `Options::hang_error` (default 2 s, zero disables it). Bevy and Tauri report long hangs with a stack, non-fatal on recovery or fatal on the next launch if the app dies.
 - On supported macOS and Linux targets, debugger breaks no longer count as hangs. The SDK skips hang measurements and errors under a debugger.
