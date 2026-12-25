@@ -451,3 +451,43 @@ fn release_counts_toward_track_limit() {
     assert_eq!(warnings.load(Ordering::Relaxed), 1);
     assert!(c.shared().state.lock().unwrap().queue.pending.is_empty());
 }
+
+#[test]
+fn session_mark_reserved_on_server() {
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let w = warnings.clone();
+    let c = ServerClient::new(
+        "key",
+        ServerOptions {
+            endpoint: "http://127.0.0.1:0".into(),
+            shutdown_timeout_ms: 0,
+            default_props: Properties::from_iter([("$session_start".into(), true.into())]),
+            logger: Arc::new(move |_| {
+                w.fetch_add(1, Ordering::Relaxed);
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(warnings.load(Ordering::Relaxed), 1);
+    let ctx = c.context(
+        "a",
+        Properties::from_iter([("$referrer_host".into(), "x".into())]),
+    );
+    assert_eq!(warnings.load(Ordering::Relaxed), 2);
+    ctx.track("$group_set", Properties::new(), Default::default());
+    ctx.track(
+        "ok",
+        Properties::from_iter([
+            ("$groups".into(), 1.into()),
+            ("$utm_source".into(), 1.into()),
+        ]),
+        Default::default(),
+    );
+    assert_eq!(warnings.load(Ordering::Relaxed), 4);
+    let events = c.shared().state.lock().unwrap().queue.pending.clone();
+    assert_eq!(events.len(), 1);
+    for k in ["$session_start", "$groups", "$utm_source", "$referrer_host"] {
+        assert!(!events[0].props.contains_key(k));
+    }
+}

@@ -152,7 +152,8 @@ impl ServerClient {
     fn shared(&self) -> &Shared {
         &self.0.0
     }
-    pub fn new(key: &str, o: ServerOptions) -> Option<Self> {
+    pub fn new(key: &str, mut o: ServerOptions) -> Option<Self> {
+        crate::validation::drop_reserved(&mut o.default_props, o.logger.as_ref());
         let mut opts = Options {
             endpoint: o.endpoint,
             flush_at: o.flush_at,
@@ -210,7 +211,8 @@ impl ServerClient {
         }
         Some(Self(handle))
     }
-    pub fn context(&self, id: impl Into<Value>, props: Properties) -> ServerContext {
+    pub fn context(&self, id: impl Into<Value>, mut props: Properties) -> ServerContext {
+        crate::validation::drop_reserved(&mut props, self.shared().opts.logger.as_ref());
         ServerContext {
             client: self.clone(),
             id: id.into(),
@@ -300,10 +302,11 @@ impl ServerContext {
         merged.extend(props);
         merged
     }
-    pub fn track(&self, event: &str, props: Properties, options: TrackOptions) {
+    pub fn track(&self, event: &str, mut props: Properties, options: TrackOptions) {
         let Some((s, distinct_id)) = self.valid() else {
             return;
         };
+        crate::validation::drop_reserved(&mut props, s.opts.logger.as_ref());
         let merged = self.merged_props(props);
         if let Err(w) = validate_track(event, &merged) {
             s.state.lock().unwrap().queue.record_drop();

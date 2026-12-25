@@ -67,7 +67,7 @@ fn timing_fields_and_trail() {
     assert!((before..=now()).contains(&e.time));
     assert_eq!(e.event, "$timing");
     assert_eq!(e.ttl_days, Some(7));
-    let mut expected = json!({"$name":"checkout","$duration_ms":1234,"cart":3,"$app_version":"4","$session_id":c.shared().state.lock().unwrap().session.id});
+    let mut expected = json!({"$name":"checkout","$duration_ms":1234,"cart":3,"$app_version":"4","$session_start":true,"$session_id":c.shared().state.lock().unwrap().session.id});
     for key in ["$platform", "$os", "$os_version", "$device_model"] {
         if let Some(v) = c.shared().auto.get(key) {
             expected[key] = v.clone();
@@ -76,6 +76,8 @@ fn timing_fields_and_trail() {
     assert_eq!(json!(e.props), expected);
     c.capture_error(&std::io::Error::other("failure"), Properties::new());
     assert_eq!(pending(&c)[1].props["$trail"], json!([]));
+    c.track("next", Properties::new(), None);
+    assert!(!pending(&c)[2].props.contains_key("$session_start"));
     p.warnings(0);
     assert!(c.flush());
     assert_eq!(c.shared().state.lock().unwrap().queue.outbox.len(), 1);
@@ -332,6 +334,7 @@ fn summary_window() {
     assert_eq!(events.len(), 3);
     for e in &events {
         assert!(!e.props.contains_key("$session_id"));
+        assert!(!e.props.contains_key("$session_start"));
         assert!(!e.props.contains_key("plan"));
         assert_eq!(e.ttl_days, Some(7));
     }
@@ -578,7 +581,7 @@ fn app_start_fields_and_limits() {
     let events = pending(&c);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event, "$app_start");
-    let mut expected = json!({"$duration_ms":812,"$start_kind":"cold","$app_version":"4","$session_id":c.shared().state.lock().unwrap().session.id});
+    let mut expected = json!({"$duration_ms":812,"$start_kind":"cold","$app_version":"4","$session_start":true,"$session_id":c.shared().state.lock().unwrap().session.id});
     for key in ["$platform", "$os", "$os_version", "$device_model"] {
         if let Some(v) = c.shared().auto.get(key) {
             expected[key] = v.clone();
@@ -714,6 +717,7 @@ fn request_histogram() {
         assert_eq!(e.event, "$network_stats");
         assert_eq!(e.props["$failed"], 1);
         assert!(!e.props.contains_key("$session_id"));
+        assert!(!e.props.contains_key("$session_start"));
     }
     let get = &events[0].props;
     let post = &events[1].props;
@@ -1129,4 +1133,90 @@ fn release_counts_toward_track_limit() {
         p.warnings(usize::from(release.is_some()));
         assert_eq!(pending(&c).len(), usize::from(release.is_none()));
     }
+}
+
+#[test]
+fn session_mark_and_reserved_properties() {
+    let p = Probe::default();
+    let opts = p.options();
+    let c = Client::new("k", opts.clone()).unwrap();
+    c.track("", Properties::new(), None);
+    c.track("$group_set", Properties::new(), None);
+    p.warnings(2);
+    let reserved = |v: Value| {
+        serde_json::from_value(json!({"$session_start":v,"$groups":{},"$utm_source":"x"})).unwrap()
+    };
+    c.register(reserved(json!("x")));
+    c.track("a", reserved(json!(false)), None);
+    c.track("b", reserved(json!(true)), None);
+    p.warnings(3);
+    c.shared().state.lock().unwrap().session.last -= 31 * 60 * 1000;
+    c.track("idle", Properties::new(), None);
+    c.reset();
+    c.track("c", Properties::new(), None);
+    let events = pending(&c);
+    assert_eq!(events.len(), 4);
+    for (i, e) in events.iter().enumerate() {
+        assert_eq!(
+            e.props.get("$session_start"),
+            (i != 1).then_some(&json!(true))
+        );
+        assert!(!e.props.contains_key("$groups") && !e.props.contains_key("$utm_source"));
+    }
+    drop(c);
+    let c = Client::new("k", opts).unwrap();
+    c.track("d", Properties::new(), None);
+    assert_eq!(pending(&c).last().unwrap().props["$session_start"], true);
+}
+
+#[test]
+fn session_mark_counts_toward_limit() {
+    let p = Probe::default();
+    let c = p.client();
+    let mut props = c.shared().auto.clone();
+    props.insert(
+        "$session_id".into(),
+        json!(c.shared().state.lock().unwrap().session.id),
+    );
+    for i in props.len()..255 {
+        props.insert(i.to_string(), 1.into());
+    }
+    c.track("full", props, None);
+    p.warnings(1);
+    assert!(pending(&c).is_empty());
+    c.track(
+        "other",
+        Properties::from_iter([("$session_id".into(), "other".into())]),
+        None,
+    );
+    c.track("next", Properties::new(), None);
+    let events = pending(&c);
+    assert!(!events[0].props.contains_key("$session_start"));
+    assert_eq!(events[1].props["$session_start"], true);
+}
+
+#[test]
+fn session_mark_counts_toward_error_size() {
+    let capture = |padding: usize| {
+        let c = Client::new(
+            "k",
+            Options {
+                before_send: Some(Arc::new(move |mut r| {
+                    r.insert("$frames".into(), json!([]));
+                    r.insert("pad".into(), json!("x".repeat(padding)));
+                    Some(r)
+                })),
+                ..Probe::default().options()
+            },
+        )
+        .unwrap();
+        c.capture_error(&std::io::Error::other("failure"), Properties::new());
+        c
+    };
+    let mut base = pending(&capture(0)).remove(0).props;
+    assert_eq!(base.remove("$session_start"), Some(json!(true)));
+    let c = capture(errors::MAX - errors::size(&base));
+    assert!(pending(&c).is_empty());
+    c.track("next", Properties::new(), None);
+    assert_eq!(pending(&c)[0].props["$session_start"], true);
 }

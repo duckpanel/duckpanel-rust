@@ -571,3 +571,25 @@ fn saved_hang_without_release_does_not_inherit_new_release() {
     assert_eq!(errors.len(), 1);
     assert!(!errors[0].contains_key("$release"));
 }
+
+#[test]
+fn session_mark_after_recovery() {
+    for native in [true, false] {
+        let server = if native {
+            let server = Server::new();
+            fs::write(store_path(&server), record("1", 0, OLD)).unwrap();
+            server
+        } else {
+            saved_hang().0
+        };
+        let c = held_client(&server);
+        c.track("live", Properties::new(), None);
+        {
+            let events = c.shared().state.lock().unwrap().queue.pending.clone();
+            assert_eq!(events[0].event, "$error");
+            assert!(!events[0].props.contains_key("$session_start"));
+            assert_eq!(events[1].props["$session_start"], true);
+        }
+        hang_errors(&c);
+    }
+}

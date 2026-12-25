@@ -244,7 +244,9 @@ fn review_only_after_admission() {
 #[test]
 fn full_props_keep_report_without_holding_log() {
     let c = client(options());
-    let fields = report(&c, false, "probe").len();
+    let mut probe = report(&c, false, "probe");
+    probe.remove("$session_start");
+    let fields = probe.len();
     c.register(
         (fields..255)
             .map(|i| (i.to_string(), true.into()))
@@ -372,6 +374,7 @@ fn held_byte_limit_includes_new_log() {
 fn full_byte_budget_preserves_fitted_props() {
     let c = client(options());
     let mut expected = report(&c, false, "large");
+    expected.remove("$session_start");
     c.shared().state.lock().unwrap().trail.clear();
     expected.insert("pad".into(), "".into());
     let pad = "a".repeat(errors::MAX - errors::size(&expected));

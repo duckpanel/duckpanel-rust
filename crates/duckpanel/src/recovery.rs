@@ -114,7 +114,9 @@ impl Shared {
             let crashed = crash.is_some();
             if let Some((time, p)) = crash {
                 drop(s);
-                let report = self.native_report(time, p, "signal", true);
+                let report = self
+                    .native_report(time, p, "signal", true)
+                    .map(|(_, event)| event);
                 s = self.state.lock().unwrap();
                 if let Some(event) = report.filter(|_| !s.opted_out) {
                     self.enqueue_error(&mut s, event);
@@ -132,7 +134,9 @@ impl Shared {
                 .and_then(|bytes| parse_hang(&bytes));
             if let Some((time, p)) = hang {
                 drop(s);
-                let report = self.native_report(time, p, "hang", true);
+                let report = self
+                    .native_report(time, p, "hang", true)
+                    .map(|(_, event)| event);
                 s = self.state.lock().unwrap();
                 if let Some(event) = report.filter(|_| !s.opted_out) {
                     self.enqueue_error(&mut s, event);
@@ -154,13 +158,15 @@ impl Shared {
     /// limiter, the size limits and the `$modules` caps. No attachments.
     /// `p` brings its run's release, environment, app version and session;
     /// none is added.
+    /// Keep the session locked until a live hang is queued so another event
+    /// cannot claim the same mark between validation and enqueue.
     pub(in crate::client) fn native_report(
         &self,
         time: i64,
         mut p: Properties,
         mechanism: &str,
         fatal: bool,
-    ) -> Option<Event> {
+    ) -> Option<(std::sync::MutexGuard<'_, State>, Event)> {
         let o = &self.options;
         // A record saved by an older version has no environment: left out.
         let required = p.contains_key("$environment");
@@ -187,6 +193,10 @@ impl Shared {
         let mut props = self.auto.clone();
         props.remove("$app_version");
         props.extend(p);
+        props.remove("$session_start");
+        if !fatal {
+            s.session.add_mark(&mut props);
+        }
         trim(&mut props);
         compact(&mut props);
         if size(&props) > MAX || props.len() > 255 {
@@ -197,14 +207,15 @@ impl Shared {
         if size(&merged) <= MAX && merged.len() <= 255 {
             props = merged
         }
-        Some(Event {
+        let event = Event {
             event: "$error".into(),
             time,
             props,
             distinct_id: s.queue.distinct_id.clone(),
             ttl_days: self.ttl.map(|t| t.event_days(time)),
             log_id: None,
-        })
+        };
+        Some((s, event))
     }
 }
 

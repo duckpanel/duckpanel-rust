@@ -1,6 +1,29 @@
 use serde_json::{Map, Value};
 
+pub(crate) fn drop_reserved(props: &mut Map<String, Value>, logger: &dyn Fn(&str)) {
+    let before = props.len();
+    for key in [
+        "$session_start",
+        "$groups",
+        "$referrer_host",
+        "$utm_source",
+        "$utm_medium",
+        "$utm_campaign",
+        "$utm_term",
+        "$utm_content",
+    ] {
+        props.remove(key);
+    }
+    if props.len() != before {
+        logger("duckpanel: reserved properties dropped");
+    }
+}
+
 const RESERVED_EVENTS: &[(&str, &str)] = &[
+    (
+        "$group_set",
+        "duckpanel: $group_set is the SDK's own event name, ignored",
+    ),
     (
         "$error",
         "duckpanel: $error is the SDK's own report name, ignored",

@@ -282,6 +282,8 @@ impl Client {
         let mut base = shared.auto.clone();
         base.insert("$session_id".into(), state.session.id.clone().into());
         base.extend(p);
+        base.remove("$session_start");
+        state.session.add_mark(&mut base);
         let mut p = base;
         trim(&mut p);
         if size(&p) > MAX || p.len() > 255 {
@@ -517,6 +519,7 @@ fn capture_panic(shared: &Shared, info: &std::panic::PanicHookInfo<'_>) -> Optio
     p.insert("$handled".into(), false.into());
     p.insert("$fatal".into(), true.into());
     props.extend(p);
+    props.remove("$session_start");
     trim(&mut props);
     if size(&props) > MAX || props.len() > 255 {
         return None;

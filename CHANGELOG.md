@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The first event of each session now carries `$session_start: true`.
+- `$session_start`, `$groups`, `$referrer_host` and `$utm_*` passed by the app are dropped with a warning; only the SDK sets them. `$group_set` can no longer be tracked directly.
+
 - Every event now carries the `release` option as `$release`, and `$environment` when the environment is not production, not only error reports.
 
 - Added a headless Bevy conformance adapter and its [contract 1.3 device report](docs/conformance/contract-1.3-bevy.txt).

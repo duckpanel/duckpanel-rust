@@ -202,7 +202,9 @@ impl Options {
     }
 }
 use uuid::Uuid;
+#[derive(Clone)]
 struct Session {
+    marked: bool,
     id: String,
     last: i64,
 }
@@ -211,6 +213,12 @@ impl Session {
         Self {
             id: Uuid::new_v4().to_string(),
             last: time,
+            marked: false,
+        }
+    }
+    fn add_mark(&self, props: &mut Properties) {
+        if !self.marked && props.get("$session_id").and_then(Value::as_str) == Some(&self.id) {
+            props.insert("$session_start".into(), true.into());
         }
     }
     /// True when the session was renewed.
@@ -425,6 +433,7 @@ impl Client {
                 Queue::default()
             }
         };
+        crate::validation::drop_reserved(&mut queue.registered, options.logger.as_ref());
         if queue.anon_id.is_empty() {
             queue.anon_id = queue.distinct_id.clone();
         }
@@ -631,8 +640,8 @@ impl Client {
             held.filter(|_| ms.round() >= self.shared().options.hang_error.as_millis() as f64)
         {
             let shared = self.shared();
-            if let Some(event) = shared.native_report(time, p, "hang", false) {
-                self.update(shared.state.lock().unwrap(), Snapshot::Coalesce, |s| {
+            if let Some((state, event)) = shared.native_report(time, p, "hang", false) {
+                self.update(state, Snapshot::Coalesce, |s| {
                     if !s.opted_out {
                         shared.enqueue_error(s, event);
                     }
@@ -908,7 +917,8 @@ impl Client {
         }
     }
 
-    pub fn register(&self, props: Properties) {
+    pub fn register(&self, mut props: Properties) {
+        crate::validation::drop_reserved(&mut props, self.shared().options.logger.as_ref());
         self.active(Snapshot::Immediate, |s| {
             s.queue.registered.extend(props);
             Ok(())
@@ -1007,7 +1017,8 @@ impl Client {
         })
     }
 
-    pub fn track(&self, event: &str, props: Properties, ttl: Option<Value>) {
+    pub fn track(&self, event: &str, mut props: Properties, ttl: Option<Value>) {
+        crate::validation::drop_reserved(&mut props, self.shared().options.logger.as_ref());
         self.active(Snapshot::Coalesce, |s| self.enqueue(s, event, props, ttl))
     }
     fn enqueue(
@@ -1022,16 +1033,17 @@ impl Client {
         let mut props = state.queue.registered.clone();
         props.extend(shared.auto.clone());
         shared.options.add_release_props(&mut props);
-        props.insert("$session_id".into(), state.session.id.clone().into());
+        // A rejected track must not extend or renew the session.
+        let mut session = state.session.clone();
+        session.touch(time);
+        props.insert("$session_id".into(), session.id.clone().into());
         props.extend(caller.clone());
+        session.add_mark(&mut props);
         if let Err(w) = validate_track(event, &props) {
             state.queue.record_drop();
             return Err(w);
         }
-        state.session.touch(time);
-        if !caller.contains_key("$session_id") {
-            props.insert("$session_id".into(), state.session.id.clone().into());
-        }
+        state.session = session;
         self.queue_event(state, event, props, caller, ttl, time)
     }
 
@@ -1116,6 +1128,7 @@ impl Shared {
             #[cfg(not(duckpanel_native))]
             state.session.touch(time);
             props.insert("$session_id".into(), state.session.id.clone().into());
+            state.session.add_mark(&mut props);
         }
         props.extend(caller);
         props.extend(fields);
@@ -1168,6 +1181,11 @@ impl Shared {
                 // Fall back to a synchronous snapshot if journaling fails.
                 state.snapshot_deadline = None;
             }
+        }
+        if event.props.get("$session_start") == Some(&Value::Bool(true))
+            && event.props.get("$session_id").and_then(Value::as_str) == Some(&state.session.id)
+        {
+            state.session.marked = true;
         }
         state.queue.pending.push_back(event);
         shared.resolve(&state.queue.limit(opts.max_queued_events), None);
