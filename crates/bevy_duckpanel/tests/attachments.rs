@@ -1,5 +1,5 @@
 use bevy_app::{App, Update};
-use bevy_duckpanel::{Duckpanel, DuckpanelNoCapture, DuckpanelPlugin, Rect, Regions};
+use bevy_duckpanel::{Duckpanel, DuckpanelNoCapture, DuckpanelPlugin};
 use bevy_ecs::error::{BevyError, ErrorContext, FallbackErrorHandler, Severity};
 use duckpanel::{LogWriter, Options};
 use serde_json::{Value, json};
@@ -25,7 +25,7 @@ fn previous(mut error: BevyError, _: ErrorContext) {
     }
 }
 
-fn serve(listener: TcpListener, delivered: mpsc::Sender<()>) -> Vec<Value> {
+fn serve(listener: TcpListener, delivered: mpsc::Sender<Option<Vec<u8>>>) -> Vec<Value> {
     let mut errors = vec![];
     for socket in listener.incoming() {
         let mut socket = socket.unwrap();
@@ -49,7 +49,7 @@ fn serve(listener: TcpListener, delivered: mpsc::Sender<()>) -> Vec<Value> {
         if headers.starts_with("put ") {
             assert!(headers.contains("content-type: image/jpeg"));
             assert!(bytes.starts_with(&[255, 216]));
-            delivered.send(()).unwrap();
+            delivered.send(Some(bytes)).unwrap();
         } else {
             let batch: Value =
                 serde_json::from_reader(flate2::read::GzDecoder::new(&bytes[..])).unwrap();
@@ -63,7 +63,7 @@ fn serve(listener: TcpListener, delivered: mpsc::Sender<()>) -> Vec<Value> {
                 if first["kind"] == "screenshot" {
                     answer = json!({"attachments":[{"id":first["id"],"token":"test"}]});
                 } else {
-                    delivered.send(()).unwrap();
+                    delivered.send(None).unwrap();
                 }
             }
         }
@@ -225,8 +225,10 @@ fn panic_payload() {
     }
 }
 
+#[cfg(not(feature = "screenshot"))]
 #[test]
 fn screenshots() {
+    use bevy_duckpanel::{Rect, Regions};
     let rect = Rect {
         x: 0,
         y: 0,

@@ -1,5 +1,6 @@
 #[cfg(feature = "screenshot")]
-#[cfg_attr(not(test), allow(dead_code))]
+mod capture;
+#[cfg(feature = "screenshot")]
 mod regions;
 
 use bevy_app::{App, AppExit, First, Last, Plugin};
@@ -110,16 +111,27 @@ impl Duckpanel {
         if !self.screenshot_wanted() {
             return;
         }
-        let request = {
-            let mut slot = self
-                .pending
-                .request
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            self.pending.wanted.store(false, Relaxed);
-            slot.take()
-        };
-        let Some(request) = request else { return };
+        if let Some(request) = self.take_request() {
+            Self::encode(request, rgba, width, height, regions, false);
+        }
+    }
+    fn take_request(&self) -> Option<ScreenshotRequest> {
+        let mut slot = self
+            .pending
+            .request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.pending.wanted.store(false, Relaxed);
+        slot.take()
+    }
+    fn encode(
+        request: ScreenshotRequest,
+        mut rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+        regions: Regions,
+        bgra: bool,
+    ) {
         // If thread creation fails, dropping the closure declines the request.
         struct Reply(Option<ScreenshotRequest>);
         impl Drop for Reply {
@@ -133,9 +145,16 @@ impl Duckpanel {
         let _ = std::thread::Builder::new().spawn(move || {
             if let Some(request) = reply.0.take() {
                 let mask = request.mask();
-                let shot = catch_unwind(|| encode_screenshot(&rgba, width, height, &regions, mask))
-                    .ok()
-                    .flatten();
+                let shot = catch_unwind(move || {
+                    if bgra {
+                        for pixel in rgba.as_chunks_mut::<4>().0 {
+                            pixel.swap(0, 2);
+                        }
+                    }
+                    encode_screenshot(&rgba, width, height, &regions, mask)
+                })
+                .ok()
+                .flatten();
                 request.complete(shot);
             }
         });
@@ -255,6 +274,7 @@ impl Plugin for DuckpanelPlugin {
             && let Some(dp) = world.get_resource::<Duckpanel>()
         {
             dp.install_screenshot_source();
+            capture::install(app, &self.options);
         }
     }
 }
@@ -438,6 +458,14 @@ mod tests {
         app.add_plugins(plugin)
             .insert_resource(Level)
             .duckpanel_screen::<Level>(|_| "Game".into());
+        #[cfg(feature = "screenshot")]
+        if attach_screenshot {
+            app.insert_sub_app(bevy_render::RenderApp, bevy_app::SubApp::new());
+            app.world_mut()
+                .spawn((bevy_window::Window::default(), bevy_window::PrimaryWindow));
+            app.finish();
+            app.cleanup();
+        }
         let mut baseline = 0;
         for (name, a) in [("bare", &mut bare), ("plugin", &mut app)] {
             // The example's `bevy` dev-dependency turns on the multi-threaded

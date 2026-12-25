@@ -40,9 +40,12 @@ pub(crate) struct RegionQuery<'w, 's> {
     candidates: Candidates<'w, 's>,
 }
 impl RegionQuery<'_, '_> {
-    pub(crate) fn gather(&self) -> Result<Frame, &'static str> {
+    pub(crate) fn primary(&self) -> Result<(Entity, (u32, u32)), &'static str> {
         let (primary, window) = self.windows.single().map_err(|_| "no primary window")?;
-        let size = (window.physical_width(), window.physical_height());
+        Ok((primary, (window.physical_width(), window.physical_height())))
+    }
+    pub(crate) fn gather(&self) -> Result<Frame, &'static str> {
+        let (primary, size) = self.primary()?;
         let on_primary = |target: &RenderTarget| {
             matches!(target, RenderTarget::Window(WindowRef::Primary))
                 || matches!(target,RenderTarget::Window(WindowRef::Entity(e)) if *e==primary)
@@ -85,8 +88,11 @@ impl RegionQuery<'_, '_> {
                         .target_info
                         .as_ref()
                         .ok_or("camera has no target info")?
-                        .physical_size
-                        .as_vec2();
+                        .physical_size;
+                    if (pixels.x, pixels.y) != size {
+                        return Err("camera size differs from the window");
+                    }
+                    let pixels = pixels.as_vec2();
                     let mut bounds = Bounds::new();
                     let mut behind = 0;
                     let mut beyond_far = 0;
@@ -314,6 +320,33 @@ mod tests {
         w.get_mut::<Camera>(c).unwrap().viewport = Some(Default::default());
         mark(&mut w, 0.5);
         assert!(gather(&mut w).is_err());
+    }
+    #[test]
+    fn mismatched_camera_size() {
+        let (mut w, c) = scene();
+        w.get_mut::<Camera>(c)
+            .unwrap()
+            .computed
+            .target_info
+            .as_mut()
+            .unwrap()
+            .physical_size
+            .x += 1;
+        mark(&mut w, 0.5);
+        assert_eq!(gather(&mut w), Err("camera size differs from the window"));
+    }
+    #[test]
+    fn irrelevant_world_cameras() {
+        let (mut w, c) = scene();
+        w.get_mut::<Camera>(c).unwrap().is_active = false;
+        w.spawn((
+            camera(),
+            RenderTarget::None {
+                size: Default::default(),
+            },
+        ));
+        mark(&mut w, 0.5);
+        assert!(gather(&mut w).unwrap().is_empty());
     }
     #[test]
     fn missing_target_info() {
